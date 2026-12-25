@@ -13,7 +13,7 @@ use crate::deck::{Act, Page};
 use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
-use crate::skin::{ELSEWHERE, PLAY, Skin, TALK};
+use crate::skin::{ELSEWHERE, PANEL, PLAY, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
 use crate::voice::{Room, Voice};
@@ -361,6 +361,9 @@ impl App {
             if command == TALK {
                 return self.talk(time);
             }
+            if command == PANEL {
+                return self.turn_cockpit(time);
+            }
             self.open_deck(if command == PLAY { Page::Videos } else { Page::Main }, time);
             return self.repaint(time);
         }
@@ -492,6 +495,7 @@ impl App {
             }
             Act::Flip(name) => self.flip(name, time),
             Act::Play(file) => self.play(vec![file], time),
+            Act::Panel => self.turn_cockpit(time),
             Act::Page(_) => {}
         }
     }
@@ -518,7 +522,7 @@ impl App {
     fn turn_cockpit(&mut self, time: i64) {
         let size = pty::size();
         if cockpit::width(size.ws_col as usize, size.ws_row as usize) == 0 || self.config.is_on("zen") {
-            return self.voice.note("the side panel needs a wider window: 150 columns and 28 rows", time);
+            return self.voice.note("the right side needs a wider window: 150 columns and 28 rows", time);
         }
         self.flip("cockpit", time);
     }

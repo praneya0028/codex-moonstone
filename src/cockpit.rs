@@ -24,7 +24,7 @@ const MOST_CHANGES: usize = 6;
 const LATE_MS: i64 = 1000;
 const KEYS: [(&str, &str); 7] = [
     ("Ctrl+K", "a menu with everything"),
-    ("Ctrl+\\", "hide or show this side"),
+    ("/panel", "hide or show this side"),
     ("/talk", "speak with me out loud"),
     ("/side", "a second chat beside it"),
     ("paste", "a picture or a video"),

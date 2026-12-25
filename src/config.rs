@@ -25,9 +25,9 @@ pub const SWITCHES: [Switch; 9] = [
     Switch { name: "motion", title: "Motion", short: "everything that moves", about: "animations, fades and the light that follows your typing", normal: true },
     Switch {
         name: "cockpit",
-        title: "Side panel",
+        title: "Right side",
         short: "the right side of a wide window",
-        about: "in a wide window: what goes on, every step, the changed files and your limits. Ctrl+\\ hides it",
+        about: "in a wide window: what goes on, every step, the changed files and your limits. /panel hides it",
         normal: true,
     },
     Switch { name: "hud", title: "Reactor", short: "and the live wave", about: "the reactor on an empty screen and the live wave while Codex works", normal: true },

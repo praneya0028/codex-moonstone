@@ -40,6 +40,8 @@ pub enum Act {
     /// Types a command of Codex and sends it.
     Command(&'static str),
     Talk,
+    /// Closes or opens the cockpit.
+    Panel,
     Page(Page),
     /// Shows a setting without keeping it, or keeps it.
     Try(&'static str, &'static str),
@@ -77,10 +79,11 @@ const fn next(name: &'static str, about: &'static str, key: &'static str, act: A
 }
 
 /// What you need every day, the most used first.
-const MAIN: [Row; 15] = [
+const MAIN: [Row; 16] = [
     row("Ask on the side", "a second chat, right next to this one", "/side", Act::Side),
     row("Talk", "live and out loud, hands-free", "/talk", Act::Talk),
     row("Play a video", "right here, with its sound", "/play", Act::Page(Page::Videos)),
+    row("Right side", "hide it or show it", "/panel", Act::Panel),
     next("Model", "which one, and how hard it thinks", "/model", Act::Command("/model")),
     row("Go back", "change an earlier message", "esc esc", Act::Rewind),
     row("New chat", "a clean start", "/new", Act::Command("/new")),
@@ -516,7 +519,7 @@ mod tests {
             deck.rows().iter().map(|row| row.name.to_string()).collect::<Vec<_>>()
         };
         assert_eq!((names("re")[0].as_str(), names("rev")[0].as_str()), ("Rename", "Review"));
-        assert_eq!(names("side")[0], "Ask on the side");
+        assert_eq!((names("side")[0].as_str(), names("panel")[0].as_str(), names("hide")[0].as_str()), ("Ask on the side", "Right side", "Right side"));
         assert_eq!(names("resume")[0], "Earlier chats");
         assert_eq!((names("rew").len(), names("esc")[0].as_str(), names("mo")[0].as_str()), (0, "Go back", "Model"));
         let mut talking = deck();

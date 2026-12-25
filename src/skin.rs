@@ -42,10 +42,11 @@ const HALF_MS: i64 = 50;
 pub const TALK: &str = "/talk";
 pub const DECK: &str = "/deck";
 pub const PLAY: &str = "/play";
-const OWN: [&str; 3] = [TALK, DECK, PLAY];
+pub const PANEL: &str = "/panel";
+const OWN: [&str; 4] = [TALK, DECK, PLAY, PANEL];
 const DECK_KEY: &str = "Ctrl+K menu";
 /// Stands in front of it while the cockpit is closed.
-const COCKPIT_KEY: &str = "Ctrl+\\ side panel · ";
+const COCKPIT_KEY: &str = "/panel shows the right side · ";
 /// Codex shows its own voice in one of the last rows.
 const CODEX_VOICE_ROWS: usize = 12;
 
@@ -917,7 +918,13 @@ impl Skin {
 
     /// What the talk command does, as soon as you begin to type it.
     fn hint(&self) -> Option<String> {
-        let line = self.line().filter(|line| self.has_voice && line.starts_with('/'))?;
+        let line = self.line().filter(|line| line.starts_with('/'))?;
+        if ["/pan", "/pane", PANEL].contains(&line.trim_end()) {
+            return Some(format!("{PANEL} · hide or show the right side"));
+        }
+        if !self.has_voice {
+            return None;
+        }
         let who = if self.name.is_empty() { "Moonstone" } else { &self.name };
         match line.trim_end() {
             "/t" | "/ta" | "/tal" | TALK => Some(format!("{TALK} · speak with {who}, hands-free")),

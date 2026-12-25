@@ -45,7 +45,7 @@ In a wide window the right side belongs to Rock. You always see what is going on
 - **The files that changed**
 - **Systems:** your limits, how full the context is, the free memory and the branch, as lines of light that warn you
 
-**`Ctrl+\` closes it and opens it again**, and so does a click on its `×` or on the mark at the input line. Codex gets the whole width at once, and the next tab starts the way you left it. It needs 150 columns and 28 rows. In a smaller window Codex has all of it.
+**Type `/panel` and press enter to hide it or show it again.** A click on its `×` or on the mark at the input line does the same, and so does `Ctrl+\`, also while you write. Codex gets the whole width at once, and the next tab starts the way you left it. It needs 150 columns and 28 rows. In a smaller window Codex has all of it.
 
 ### One key for everything
 
@@ -54,7 +54,7 @@ In a wide window the right side belongs to Rock. You always see what is going on
 Press `Ctrl+K` in an empty box, or click on Rock. A menu opens over your chat with everything you can do, in plain words. Type two letters and press enter.
 
 - **A side chat** next to your chat, and back again with the same two keys. Rock goes where you are
-- Talk, play a video, model, go back, new chat, earlier chats, make room, rename, what changed, review, agents
+- Talk, play a video, hide the right side, model, go back, new chat, earlier chats, make room, rename, what changed, review, agents
 - Less common commands appear when you type them, like `/plan`, `/mcp` or `/status`
 - **Themes, companions and all switches**, live. You see each one while you go through the list, and Esc takes it back
 
@@ -209,6 +209,7 @@ It is used every day in Orca. kitty, Ghostty and WezTerm get their pictures in t
 | --- | --- |
 | `moonstone` | Codex with this look. All of Codex's own arguments work |
 | `/talk`, typed in the box | starts a live conversation |
+| `/panel`, typed in the box | hides or shows the cockpit |
 | `/deck`, typed in the box | opens the menu, like `Ctrl+K` |
 | `/play`, with or without a path | plays a video |
 | `moonstone setup` | adds the status bar and stops the jump at the end of a turn, `--undo` removes both |
@@ -229,7 +230,7 @@ Change them in the menu and they work at once. They live in `~/.config/moonstone
 | `name` | `Rock` | what your assistant is called |
 | `you` | your first name | what it calls you |
 | `speaker` | `Daniel` | the system voice it speaks with |
-| `cockpit` | on | the side panel of a wide window, `Ctrl+\` |
+| `cockpit` | on | the side panel of a wide window, `/panel` |
 | `hud` | on | the reactor, the track and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
 | `voice` | on | hold space to talk, and `/talk` |
@@ -248,7 +249,7 @@ All keys of Codex stay as they are. These are new:
 | Key | What it does |
 | --- | --- |
 | Ctrl+K, in an empty box | the menu. With text in the box it does what it does in Codex |
-| Ctrl+\ | closes and opens the cockpit |
+| Ctrl+\ | hides or shows the cockpit, like `/panel` |
 | hold space | talk. Esc while you hold it throws the words away |
 | Esc twice | clears the box. Up brings the draft back. In Vim mode Esc is only Vim's |
 | space, while it reads an answer in a conversation | it stops and listens |
