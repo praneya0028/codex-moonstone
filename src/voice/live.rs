@@ -209,9 +209,9 @@ impl Voice {
     pub(super) fn live_label(&self) -> &'static str {
         match (self.state, self.live.room) {
             (State::Recording, _) if self.level.is_none() => "● live · one moment",
-            (State::Recording, _) => "● live · listening",
+            (State::Recording, _) => "● live · listening · esc ends",
             (State::Resting, Room::Busy) => "○ live · at work",
-            (State::Resting, Room::Speaking) => "○ live · space to interrupt",
+            (State::Resting, Room::Speaking) => "○ live · space interrupts · esc ends",
             (State::Resting, Room::Taken) => "○ live · on hold",
             (State::Resting, Room::Free) => "○ live",
             _ => "○ live · sending",

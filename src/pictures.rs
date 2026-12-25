@@ -109,6 +109,13 @@ impl Pictures {
         self.open.is_some()
     }
 
+    /// The terminal may have lost the large picture.
+    pub fn again(&mut self) {
+        if let Some(open) = &mut self.open {
+            (open.sent, open.placed) = (false, false);
+        }
+    }
+
     /// While a picture is being read or fading in, someone has to look after it.
     pub fn is_moving(&self, now: i64) -> bool {
         self.clear || self.open.as_ref().is_some_and(|open| open.loading.is_some() || (now - open.since) as f64 <= DIM_MS)
@@ -461,13 +468,18 @@ impl Pictures {
         self.open.as_ref()?.area
     }
 
+    /// The large picture with its border, or whatever else covers the chat.
+    pub fn frame(&self) -> Option<(usize, usize, usize, usize)> {
+        let around = |(x, y, cols, rows): (usize, usize, usize, usize)| (x.saturating_sub(2), y.saturating_sub(2), cols + 4, rows + 4);
+        self.area().map(around).or(self.cover)
+    }
+
     /// Other pictures would shine through the large one, so they leave the terminal first. It keeps their pixels.
     pub fn make_room(&mut self, screen: &Screen, out: &mut Vec<u8>) {
         if std::mem::take(&mut self.clear) {
             out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={ID},q=2;\x1b\\").as_bytes());
         }
-        let around = |(x, y, cols, rows): (usize, usize, usize, usize)| (x.saturating_sub(2), y.saturating_sub(2), cols + 4, rows + 4);
-        let Some(frame) = self.area().map(around).or(self.cover) else { return };
+        let Some(frame) = self.frame() else { return };
         for (id, placed) in &screen.placed {
             if placed.meets(frame) && !self.hidden.contains(id) {
                 out.extend_from_slice(format!("\x1b_Ga=d,d=i,i={id},q=2;\x1b\\").as_bytes());

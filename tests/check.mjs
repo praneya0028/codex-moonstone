@@ -56,14 +56,26 @@ recap_2026_seen = true
   return { home, work: fs.realpathSync(work), log, port, group }
 }
 
-async function drive({ home, work, port, log, group }, command) {
+// With COCKPIT=1 our window is wider, so Codex gets the same columns next to the cockpit.
+const cockpit = (cols, rows) => cols >= 150 && rows >= 28 ? Math.min(54, Math.max(40, Math.floor(cols / 4))) : 0
+function around(cols, rows) {
+  for (let all = cols; all < cols + 60; all++) if (all - cockpit(all, rows) === cols) return all
+  return cols
+}
+
+async function drive({ home, work, port, log, group }, command, isWide = false) {
   const server = spawn(process.execPath, [path.join(here, 'mock.mjs'), port, log, work, SLOW[group] ?? 200], { stdio: 'ignore' })
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ORCA|MOONSTONE|CODEX|CLAUDE)/.test(name)))
   // Never the real microphone, editor or settings.
   Object.assign(env, { CODEX_HOME: home, XDG_CONFIG_HOME: home, MOCK_KEY: 'x', TERM: 'xterm-256color', COLORTERM: 'truecolor', MOONSTONE_AUDIO_FILE: '/dev/null', EDITOR: path.join(root, 'editor.sh'), VISUAL: path.join(root, 'editor.sh') })
+  if (!isWide) {
+    fs.mkdirSync(path.join(home, 'moonstone'), { recursive: true })
+    fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), 'cockpit = false\n')
+  }
   if (process.env.PICTURES) Object.assign(env, { TERM_PROGRAM: 'Orca', ORCA_IMAGE_PROTOCOL: 'kitty' })
-  const [cols, rows] = [110, 44]
-  const term = modern(new headless.Terminal({ cols, rows, allowProposedApi: true, scrollback: 0, logLevel: 'off' }))
+  let [cols, rows] = [110, 44]
+  const all = () => isWide ? around(cols, rows) : cols
+  const term = modern(new headless.Terminal({ cols: all(), rows, allowProposedApi: true, scrollback: 0, logLevel: 'off' }))
   let [last, drawing, cursor, exited] = [0, false, true, false]
   for (const [final, on] of [['h', true], ['l', false]]) {
     term.parser.registerCsiHandler({ prefix: '?', final }, modes => {
@@ -72,7 +84,7 @@ async function drive({ home, work, port, log, group }, command) {
       return false
     })
   }
-  const child = pty.spawn(command[0], command.slice(1), { cols, rows, cwd: work, env, name: 'xterm-256color', encoding: null })
+  const child = pty.spawn(command[0], command.slice(1), { cols: all(), rows, cwd: work, env, name: 'xterm-256color', encoding: null })
   const letters = new StringDecoder('utf8')
   child.onExit(() => { exited = true })
   child.onData(data => {
@@ -83,7 +95,7 @@ async function drive({ home, work, port, log, group }, command) {
     if (text.includes('\x1b]10;?')) child.write('\x1b]10;rgb:ffff/ffff/ffff\x1b\\')
   })
   term.onData(data => child.write(data))
-  const screen = () => Array.from({ length: term.rows }, (_, y) => term.buffer.active.getLine(y).translateToString(true))
+  const screen = () => Array.from({ length: term.rows }, (_, y) => term.buffer.active.getLine(y).translateToString(true, 0, cols).trimEnd())
   const screens = {}
   const steps = JSON.parse(fs.readFileSync(path.join(here, 'steps', `${group}.json`), 'utf8').replaceAll('IMG', path.join(work, 'dot.png')))
   for (const step of steps) {
@@ -94,8 +106,9 @@ async function drive({ home, work, port, log, group }, command) {
       await sleep(step.after ?? 150)
     }
     if (step.resize) {
-      term.resize(...step.resize)
-      child.resize(...step.resize)
+      [cols, rows] = step.resize
+      term.resize(all(), rows)
+      child.resize(all(), rows)
     }
     if (step.key) child.write(step.key)
     if (step.wait) await sleep(step.wait)
@@ -176,7 +189,7 @@ const fail = text => { wrong++; console.log(`  ✗ ${text}`) }
 
 async function check(group) {
   const sides = Object.keys(SIDES).map(side => prepare(group, side))
-  const [codex, ours] = await Promise.all(sides.map((side, i) => drive(side, Object.values(SIDES)[i])))
+  const [codex, ours] = await Promise.all(sides.map((side, i) => drive(side, Object.values(SIDES)[i], i === 1 && Boolean(process.env.COCKPIT))))
   if (codex.ended !== ours.ended) fail(`${group}: only one of them ended`)
   for (const name of Object.keys(codex.screens)) {
     const [screen, other] = withoutFacts(codex.screens[name], ours.screens[name])

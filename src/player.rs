@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use crate::color::Theme;
 use crate::deck::step_back;
 use crate::grid::*;
-use crate::screen::Screen;
+use crate::screen::{Placed, Screen};
 use crate::stage::{cell_of, show};
 use crate::{keys, launch, paste, pictures, sprite};
 
@@ -145,6 +145,8 @@ impl Open {
 pub struct Player {
     open: Option<Open>,
     clear: bool,
+    /// Where its picture was. Some terminals keep a mark in every cell of it until something is written there.
+    pub left: Vec<Placed>,
     frame: Option<Area>,
     bar: Option<(usize, usize, usize)>,
 }
@@ -152,6 +154,13 @@ pub struct Player {
 impl Player {
     pub fn is_open(&self) -> bool {
         self.open.is_some()
+    }
+
+    /// The terminal may have lost the picture that stands still.
+    pub fn again(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.is_new = open.last.is_some();
+        }
     }
 
     pub fn is_moving(&self, now: i64) -> bool {
@@ -188,7 +197,10 @@ impl Player {
     }
 
     pub fn shut(&mut self) {
-        self.clear |= self.open.take().is_some_and(|open| open.last.is_some());
+        if let Some(open) = self.open.take() {
+            self.clear |= open.last.is_some();
+            self.left.extend(open.area.map(placed));
+        }
         (self.frame, self.bar) = (None, None);
     }
 
@@ -245,7 +257,7 @@ impl Player {
             let even = |pixels: f64| ((pixels * fine / 2.0).round() as usize).max(8) * 2;
             open.size = (even(across * scale), even(down * scale));
             let at = open.position();
-            open.area = Some(area);
+            self.left.extend(open.area.replace(area).map(placed));
             open.play(at);
         }
         if let Some(run) = &open.run
@@ -309,6 +321,10 @@ impl Player {
     }
 }
 
+fn placed((x, y, cols, rows): Area) -> Placed {
+    Placed { x, y, cols, rows, hash: 0 }
+}
+
 /// So a name can never be read as an address or an option.
 fn link(file: &Path) -> std::ffi::OsString {
     let mut link = std::ffi::OsString::from("file:");
@@ -349,6 +365,27 @@ pub fn videos_in(folder: &Path) -> Vec<PathBuf> {
     files.sort_by_key(|file| std::cmp::Reverse(time(file)));
     files.truncate(MOST_LISTED);
     files
+}
+
+#[cfg(test)]
+impl Player {
+    /// One that shows its last frame in this place, without ffmpeg.
+    pub fn standing(area: Area) -> Player {
+        let open = Open {
+            file: "/a.mp4".into(),
+            since: 0,
+            asking: None,
+            facts: Facts { seconds: 8.0, across: 16.0, down: 9.0, has_sound: false },
+            run: None,
+            from: 0.0,
+            area: Some(area),
+            size: (16, 8),
+            last: Some("AAAA".into()),
+            is_new: true,
+            was_going: false,
+        };
+        Player { open: Some(open), ..Player::default() }
+    }
 }
 
 #[cfg(test)]

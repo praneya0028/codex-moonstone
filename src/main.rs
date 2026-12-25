@@ -3,6 +3,7 @@
 mod answers;
 mod app;
 mod avatar;
+mod cockpit;
 mod color;
 mod config;
 mod deck;
@@ -44,6 +45,7 @@ fn replay(args: &[&str]) {
     let colors: &[u8] =
         if args[3] == "1" { b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b]10;rgb:1414/1414/1414\x1b\\" } else { b"\x1b]11;rgb:2424/2727/2e2e\x1b\\\x1b]10;rgb:ffff/ffff/ffff\x1b\\" };
     skin.learn(colors);
+    skin.panel = args.get(7).and_then(|panel| panel.parse().ok()).unwrap_or(0);
     let mut out = std::io::stdout().lock();
     let mut send = |bytes: &[u8]| {
         out.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();

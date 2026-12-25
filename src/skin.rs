@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::cockpit::{self, Cockpit, Scene, State};
 use crate::color::{Color, Theme};
 use crate::deck::Deck;
 use crate::grid::*;
@@ -23,7 +24,17 @@ const FACTS_MS: i64 = 1000;
 type Area = (usize, usize, usize, usize);
 
 const FRAME_END: &[u8] = b"\x1b[?2026l";
+fn meets(a: Area, b: Area) -> bool {
+    Placed { x: a.0, y: a.1, cols: a.2, rows: a.3, hash: 0 }.meets(b)
+}
+
+/// Commands of Codex that show another chat or another part of this one.
+pub const ELSEWHERE: [&str; 5] = ["/clear", "/new", "/resume", "/rewind", "/fork"];
+/// Clears the rest of a line.
+const ERASE: &[u8] = b"\x1b[K";
 const CALM_MS: i64 = 400;
+/// After a pause like this the terminal may have been away.
+const LONG_AGO_MS: i64 = 3000;
 /// The end of a frame can arrive in two halves. If the second one does not come, it was something else.
 const HOLD_MS: i64 = 10;
 const HALF_MS: i64 = 50;
@@ -68,11 +79,16 @@ pub struct Skin {
     colors: [Option<Color>; 2],
     cursor_hidden: bool,
     scrolled_at: i64,
+    /// You scrolled, and have sent nothing since.
+    is_scrolled: bool,
     /// Frames Codex has finished so far.
     pub frames: u64,
     pub pictures: Pictures,
     pub stage: Stage,
     pub deck: Deck,
+    pub cockpit: Cockpit,
+    /// Columns of the cockpit on the right. Codex does not know about them.
+    pub panel: usize,
     pub player: Player,
     /// Codex has just closed one of our panels, because it has something to ask.
     pub interrupted: bool,
@@ -105,10 +121,13 @@ impl Skin {
             colors: [None, None],
             cursor_hidden: false,
             scrolled_at: i64::MIN / 2,
+            is_scrolled: false,
             frames: 0,
             pictures: Pictures::default(),
             stage: Stage::default(),
             deck: Deck::default(),
+            cockpit: Cockpit::default(),
+            panel: 0,
             player: Player::default(),
             interrupted: false,
             name: String::new(),
@@ -119,7 +138,15 @@ impl Skin {
         }
     }
 
+    /// You are back in this window or tab. All pictures are sent again.
+    pub fn come_back(&mut self) {
+        self.stage.doubt(true);
+        self.pictures.again();
+        self.player.again();
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.stage.doubt(true);
         self.screen.resize(cols, rows);
         self.shown = Grid::new(cols, rows);
         self.canvas = Grid::new(cols, rows);
@@ -132,11 +159,25 @@ impl Skin {
     /// Keys on their way to Codex. Only looked at, never changed.
     pub fn notice(&mut self, input: &[u8], now: i64) {
         if !keys::is_quiet(input) {
+            if now - self.painter.motion.key_at > LONG_AGO_MS {
+                self.stage.doubt(false);
+            }
             self.painter.motion.key_at = now;
         }
         let has = |text: &[u8]| input.windows(text.len()).any(|part| part == text);
         if [&b"\x1b[<64;"[..], b"\x1b[<65;", b"\x1b[<66;", b"\x1b[<67;", b"\x1b[5~", b"\x1b[6~"].into_iter().any(has) {
             self.scrolled_at = now;
+            self.is_scrolled = true;
+        }
+        if keys::parts(input).into_iter().any(keys::is_enter) {
+            self.is_scrolled = false;
+            // One of these brings another chat.
+            let line = self.line().unwrap_or_default();
+            let start = self.composer.map_or(0, |composer| composer.start.min(self.text.len()));
+            let is_chosen = |name: &str| self.text[..start].iter().rev().take(MENU_ROWS).any(|row| Line(row).has(&format!("› {name}")));
+            if ELSEWHERE.iter().any(|name| line.trim_end() == *name || (line.starts_with('/') && is_chosen(name))) {
+                self.cockpit.forget();
+            }
         }
     }
 
@@ -177,8 +218,7 @@ impl Skin {
             data = &joined;
         }
         while let Some(at) = data.windows(FRAME_END.len()).position(|part| part == FRAME_END) {
-            self.follow(&data[..at]);
-            out.extend_from_slice(&data[..at]);
+            self.pass(&data[..at], out);
             self.frames += 1;
             self.follow(FRAME_END);
             // The terminal shows nothing before the end of a frame. That mark comes with the other half.
@@ -194,12 +234,31 @@ impl Skin {
         // The end of a frame can be cut in two. Hold back what may be its first half.
         let held = (1..FRAME_END.len()).rev().find(|&size| data.ends_with(&FRAME_END[..size])).unwrap_or(0);
         let (rest, held) = data.split_at(data.len() - held);
-        self.follow(rest);
-        out.extend_from_slice(rest);
+        self.pass(rest, out);
         self.pending = held.to_vec();
     }
 
     /// Keeps track of what Codex draws. Its output must always get through, so a fault here only switches the look off.
+    /// Hands Codex's output on. Where it clears a line it only means the columns it knows about, not those of the cockpit.
+    fn pass(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+        while self.panel > 0
+            && let Some(at) = data.windows(ERASE.len()).position(|part| part == ERASE)
+        {
+            self.follow(&data[..at]);
+            out.extend_from_slice(&data[..at]);
+            let erase = match (self.screen.grid.cols - self.panel).saturating_sub(self.screen.cursor().0) {
+                _ if !self.screen.alternate => ERASE.to_vec(),
+                0 => Vec::new(),
+                left => format!("\x1b[{left}X").into_bytes(),
+            };
+            self.follow(&erase);
+            out.extend_from_slice(&erase);
+            data = &data[at + ERASE.len()..];
+        }
+        self.follow(data);
+        out.extend_from_slice(data);
+    }
+
     fn follow(&mut self, bytes: &[u8]) {
         if !self.lost && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.screen.feed(bytes))).is_err() {
             self.lost = true;
@@ -282,10 +341,13 @@ impl Skin {
             self.design(now);
             self.pictures.make_room(&self.screen, out);
             self.player.make_room(out);
+            self.pictures.left.append(&mut self.player.left);
             // The large picture has the stage for itself, and Codex's own pictures come first.
-            let is_free = self.enabled && !self.screen.away && !self.pictures.is_open();
             let mut wishes = std::mem::take(&mut self.painter.wishes);
-            wishes.retain(|wish| is_free && !self.screen.placed.values().any(|placed| placed.meets(wish.area)));
+            let is_ours = self.enabled && !self.screen.away;
+            let frame = self.pictures.frame();
+            let is_free = |wish: &Wish| !self.pictures.is_open() || (self.is_in_cockpit(wish) && frame.is_some_and(|frame| !meets(wish.area, frame)));
+            wishes.retain(|wish| is_ours && is_free(wish) && !self.screen.placed.values().any(|placed| placed.meets(wish.area)));
             let left = self.stage.leave(&wishes, out);
             self.pictures.left.extend(left);
             let areas: Vec<Area> = self.pictures.area().or(self.player.area()).into_iter().chain(wishes.iter().map(|wish| wish.area)).collect();
@@ -325,8 +387,13 @@ impl Skin {
         let (wide, tall) = stage::cell_of(self.pictures.cell);
         self.painter.shape = tall / wide;
         let (x, y) = self.screen.cursor();
+        let cols = self.screen.grid.cols - self.panel;
+        let place = self.cockpit_place();
+        self.painter.has_cockpit = place.is_some();
+        let old_core = self.painter.core_size;
         let frame = Frame {
             source: &self.screen.grid,
+            cols,
             text: &self.text,
             theme: &self.theme,
             cursor: Cursor { x, y, visible: self.screen.cursor_visible },
@@ -336,7 +403,24 @@ impl Skin {
             calm: now - self.scrolled_at < CALM_MS,
         };
         self.composer = self.painter.paint(&frame, &mut self.canvas, now);
+        let is_new = self.painter.has_header && self.painter.messages.is_empty();
+        if !is_new {
+            self.painter.core_size = place;
+        }
+        if self.painter.core_size.is_some() && old_core.is_some() && self.painter.core_size != old_core {
+            self.painter.motion.restart_core();
+        }
         self.look_ahead(now);
+        if self.panel > 0 {
+            self.fly(cols, is_new);
+        }
+        // In another theme the reactor is drawn again. Until then the one from before stays.
+        if !self.painter.core_ready
+            && let Some(old) = self.stage.shown[3]
+            && self.painter.core_size == Some((old.area.2, old.area.3))
+        {
+            self.painter.wishes.push(old);
+        }
         if self.theme.is_turned() {
             // Codex still picks its colors for the other background.
             for (cell, source) in self.canvas.cells.iter_mut().zip(&self.screen.grid.cells) {
@@ -387,8 +471,11 @@ impl Skin {
             }
         }
         self.pictures.paint(&mut self.canvas, &mut self.screen, &self.theme, now);
+        if self.deck.is_open() {
+            self.deck.gauges = self.gauges();
+        }
         if let Some(area) = self.deck.paint(&mut self.canvas, &mut self.screen, &self.theme, &self.painter.motion, &self.you, now) {
-            self.painter.wishes.clear();
+            self.clear_stage(self.deck.area());
             if self.painter.pictures {
                 self.painter.wishes.push(Wish { look: Look::Companion(self.painter.motion.pose(false)), area });
             } else if let Some(avatar) = self.painter.avatar {
@@ -402,8 +489,8 @@ impl Skin {
             self.pictures.cover = self.deck.area();
         }
         if self.player.is_open() {
-            self.painter.wishes.clear();
             self.player.paint(&mut self.canvas, &mut self.screen, &self.theme, self.pictures.cell, now);
+            self.clear_stage(self.player.frame());
             self.pictures.cover = self.player.frame();
         }
     }
@@ -415,18 +502,99 @@ impl Skin {
         self.player.shut();
     }
 
-    /// Gets ready what the large reactor needs for the next frame.
+    /// An open panel has the stage for itself. Only the reactor in the cockpit stays, when it stands next to it.
+    fn clear_stage(&mut self, panel: Option<Area>) {
+        let mut wishes = std::mem::take(&mut self.painter.wishes);
+        wishes.retain(|wish| self.is_in_cockpit(wish) && panel.is_some_and(|panel| !meets(wish.area, panel)));
+        self.painter.wishes = wishes;
+    }
+
+    fn is_in_cockpit(&self, wish: &Wish) -> bool {
+        self.panel > 0 && matches!(wish.look, Look::Core(_)) && wish.area.0 >= self.screen.grid.cols - self.panel
+    }
+
+    /// Columns and rows of the reactor in the cockpit.
+    fn cockpit_place(&self) -> Option<(usize, usize)> {
+        let is_there = self.panel > 0 && self.painter.pictures && self.painter.hud;
+        is_there.then(|| cockpit::reactor(self.panel, self.screen.grid.rows, self.painter.shape)).flatten()
+    }
+
+    /// Draws the cockpit next to the chat.
+    fn fly(&mut self, left: usize, is_new: bool) {
+        let painter = &mut self.painter;
+        let motion = &painter.motion;
+        let mut steps = std::mem::take(&mut painter.steps);
+        let newest = painter.messages.iter().filter(|message| message.0 == 0).max_by_key(|message| message.3);
+        let last_line = |&(_, wide, start, end): &(usize, usize, usize, usize)| {
+            (start..=end).rev().map(|y| self.text[y][..wide].iter().collect::<String>().trim().to_string()).find(|line| !line.is_empty())
+        };
+        let message = newest.and_then(last_line);
+        let is_this = message.is_some() && self.cockpit.message == message;
+        if self.is_scrolled && message.is_some() && !is_this {
+            // You look at an earlier turn.
+            steps.clear();
+        }
+        self.cockpit.follow(steps, !self.is_scrolled || is_this, motion.since(), motion.now);
+        if is_new && !motion.is_busy() {
+            self.cockpit.forget();
+        } else {
+            self.cockpit.belongs(message, self.is_scrolled);
+        }
+        let state = match () {
+            _ if painter.needs_you => State::Asks,
+            _ if motion.hearing.is_some() => State::Hears,
+            _ if motion.talking => State::Speaks,
+            _ if motion.is_busy() => State::Work,
+            _ => State::Ready,
+        };
+        // In a new chat they stand around the large reactor.
+        let facts = if painter.core_size.is_some() && is_new { &[] } else { &painter.facts[..] };
+        let facts: Vec<_> = facts.iter().filter(|fact| !matches!(fact.0, "MEMORY" | "MODEL")).cloned().collect();
+        if self.composer.is_some() {
+            self.cockpit.gauges = self.gauges();
+        }
+        let gauges = if self.painter.core_size.is_some() && is_new { Vec::new() } else { self.cockpit.gauges.clone() };
+        let scene = Scene {
+            theme: &self.theme,
+            left,
+            name: if self.name.is_empty() { "Moonstone" } else { &self.name },
+            state,
+            is_new,
+            reactor: self.painter.core_size,
+            blocks: self.painter.avatar.filter(|_| !self.painter.pictures),
+            facts: &facts,
+            gauges: &gauges,
+        };
+        let place = self.cockpit.paint(&mut self.canvas, &mut self.screen, &self.painter.motion, &scene);
+        if let Some(area) = place
+            && let Some(step) = self.painter.motion.core(self.painter.core_ready)
+        {
+            self.painter.wishes.push(Wish { look: Look::Core(step as u8), area });
+        }
+    }
+
+    /// Gets ready what the reactor and the facts need for the next frame.
     fn look_ahead(&mut self, now: i64) {
-        let Some(size) = self.painter.core_size else {
+        if let Some(size) = self.painter.core_size {
+            self.painter.core_ready = self.stage.is_core_ready(&self.theme, self.pictures.cell, size);
+            if !self.painter.core_ready {
+                self.painter.motion.look_again();
+            }
+            // The other one follows without haste, so neither /clear nor your first message has to wait for it.
+            if let Some(place) = self.cockpit_place() {
+                let other = if size == place { self.painter.large_core } else { Some(place) };
+                if let Some(other) = other {
+                    self.stage.prepare_core(&self.theme, self.pictures.cell, other);
+                }
+            }
+        } else {
             self.painter.core_ready = false;
             if !self.painter.messages.is_empty() {
                 self.stage.drop_core();
             }
-            return;
-        };
-        self.painter.core_ready = self.stage.is_core_ready(&self.theme, self.pictures.cell, size);
-        if !self.painter.core_ready {
-            self.painter.motion.look_again();
+            if self.panel == 0 {
+                return;
+            }
         }
         if now - self.facts_at < FACTS_MS && !self.painter.facts.is_empty() {
             return;
@@ -476,8 +644,9 @@ impl Skin {
         for y in cursor_y..end {
             let from = if y == cursor_y { cursor_x } else { left + INPUT_COLUMN };
             for x in from..left + width {
-                let i = y * cols + x;
-                after.push(if self.screen.grid.cells[i].has(DIM) { Cell::default() } else { self.canvas.cells[i] });
+                let (cell, source) = (self.canvas.cells[y * cols + x], self.screen.grid.cells[y * cols + x]);
+                let is_cut = x == from && cell.width == 0;
+                after.push(if source.has(DIM) || is_cut { Cell::default() } else { cell });
             }
             trim(&mut after);
             if y + 1 < end {
@@ -658,6 +827,20 @@ impl Skin {
         self.line().is_some_and(|line| line.trim_end() == text)
     }
 
+    /// What the status bar measures, `7d 11% (1d 5h) | RAM 64% free | ctx 12k/872k (1%)`, as names and percent.
+    fn gauges(&self) -> Vec<(String, u8)> {
+        let Some(composer) = self.composer else { return Vec::new() };
+        let Some(row) = self.text.get(composer.end + 1) else { return Vec::new() };
+        let text = Line(&row[composer.left..composer.left + composer.width]).text();
+        let gauge = |part: &str| {
+            let (before, after) = part.split_once('%')?;
+            let from = before.rfind(|ch: char| !ch.is_ascii_digit()).map_or(0, |at| at + 1);
+            let name = format!("{}{}", part.split_whitespace().next()?, if after.trim() == "free" { " free" } else { "" });
+            Some((name, before[from..].parse::<u8>().ok()?.min(100)))
+        };
+        text.split(" | ").skip(1).filter_map(gauge).collect()
+    }
+
     /// Whether the key for the deck is free: Codex only uses it to delete text behind the cursor.
     pub fn is_deck_free(&self) -> bool {
         self.enabled && self.is_box_empty() && !self.has_mode(&["NORMAL", "REPLACE"])
@@ -672,6 +855,15 @@ impl Skin {
         // Codex lists only commands it knows. If it ever has this one, it is Codex's.
         let is_ours = !self.text[..composer.start].iter().rev().take(MENU_ROWS).any(|line| Line(line).has(&format!("› {command}")));
         (at_end && is_ours && (self.has_voice || command != TALK) && !self.has_mode(&["NORMAL", "REPLACE"])).then_some((command, text.len()))
+    }
+
+    /// What stands behind `/play` in the box. A long path goes over several rows, and nobody knows whether a space was there.
+    pub fn asked_video(&self) -> Option<[String; 2]> {
+        let Composer { mark, end, left, width, focused, .. } = self.composer?;
+        let row = |y: usize| self.screen.text(&self.screen.grid.row(y)[left + INPUT_COLUMN..left + width]).trim_end().to_string();
+        let rows: Vec<String> = (mark..end).map(row).collect();
+        let is_ours = focused && !self.has_mode(&["NORMAL", "REPLACE"]) && rows[0].strip_prefix(PLAY).is_some_and(|rest| rest.starts_with(' '));
+        is_ours.then(|| ["", " "].map(|gap| rows.join(gap)[PLAY.len()..].trim().to_string()))
     }
 
     /// Whether anything of yours is in the box: text of any length, a command or a picture.
@@ -732,7 +924,7 @@ impl Skin {
                 // Drawing below a picture would wipe it.
                 if kept.iter().any(|placed| placed.covers(x, y)) {
                     self.canvas.cells[row + x] = self.screen.grid.cells[row + x];
-                    (*wanted, inside, moved) = (false, 0, 0);
+                    (*wanted, inside, moved) = (false, (self.screen.grid.cells[row + x].width as usize).saturating_sub(1), 0);
                     continue;
                 }
                 let source = self.screen.grid.cells[row + x];
@@ -834,15 +1026,13 @@ impl Skin {
             let (params, uri) = self.screen.link(cell.link).map_or(("", ""), |(params, uri)| (params, uri));
             body.extend_from_slice(format!("\x1b]8;{params};{uri}\x1b\\").as_bytes());
         }
+        // Terminals disagree about the width of these. Clear their columns first, then none can keep something old.
+        if cell.width > 1 {
+            body.resize(body.len() + cell.width as usize, b' ');
+            body.extend_from_slice(place.as_bytes());
+        }
         match self.screen.glyph(cell.glyph) {
-            Some(text) => {
-                // Terminals disagree about the width of these. Clear their columns first, then none can keep something old.
-                if cell.width > 1 {
-                    body.resize(body.len() + cell.width as usize, b' ');
-                    body.extend_from_slice(place.as_bytes());
-                }
-                body.extend_from_slice(text.as_bytes());
-            }
+            Some(text) => body.extend_from_slice(text.as_bytes()),
             None => body.extend_from_slice(char::from_u32(cell.glyph).unwrap_or(' ').encode_utf8(&mut [0; 4]).as_bytes()),
         }
         // After anything but plain letters and lines, say where to go on. Terminals disagree about the width of symbols.
@@ -969,14 +1159,26 @@ mod tests {
     /// Whatever arrives, in any window: nothing breaks, Codex's bytes pass and nothing of ours stays behind.
     #[test]
     fn survives_anything() {
-        // More with SEEDS=1500..50000
-        let seeds = std::env::var("SEEDS").unwrap_or("0..1500".into());
+        random_sessions("0..1500", false);
+    }
+
+    #[test]
+    fn survives_anything_next_to_the_cockpit() {
+        random_sessions("0..300", true);
+    }
+
+    /// More with SEEDS=1500..50000
+    fn random_sessions(seeds: &str, is_wide: bool) {
+        let seeds = std::env::var("SEEDS").unwrap_or(seeds.into());
         let (from, to) = seeds.split_once("..").unwrap();
         let mut drawn = 0;
         for seed in from.parse().unwrap()..to.parse().unwrap() {
             let mut dice = Dice(seed);
             let (cols, rows) = if seed % 3 == 0 { (1 + dice.roll(30), 1 + dice.roll(8)) } else { (20 + dice.roll(120), 4 + dice.roll(50)) };
+            let (cols, rows) = if is_wide { (130 + cols % 90, 24 + rows) } else { (cols, rows) };
             let mut skin = Skin::new(cols, rows, "");
+            let panel = |cols, rows| if is_wide { cockpit::width(cols, rows) } else { 0 };
+            skin.panel = panel(cols, rows);
             if seed % 4 > 0 {
                 skin.learn(DARK);
             }
@@ -989,7 +1191,7 @@ mod tests {
             // A second terminal that only sees what leaves this program.
             let (mut mirror, mut seen) = (Screen::new(cols, rows), 0);
             skin.feed(&codex.clone(), now, &mut out);
-            let (mut wide, mut tall) = (cols, rows);
+            let (mut wide, mut tall) = (cols - skin.panel, rows);
             for _ in 0..200 {
                 now += dice.roll(60) as i64;
                 let mut piece = PIECES[dice.roll(PIECES.len())].to_string();
@@ -1012,8 +1214,13 @@ mod tests {
                         (wide, tall) = (1 + dice.roll(90), 1 + dice.roll(40));
                         mirror.feed(&out[seen..]);
                         seen = out.len();
+                        if is_wide {
+                            (wide, tall) = (wide + 120, tall + 20);
+                        }
+                        skin.panel = panel(wide, tall);
                         skin.resize(wide, tall);
                         mirror.resize(wide, tall);
+                        wide -= skin.panel;
                         // Codex clears the screen after a resize.
                         codex.extend_from_slice(b"\x1b[2J");
                         skin.feed(b"\x1b[2J", now, &mut out);
@@ -1034,7 +1241,8 @@ mod tests {
                 for part in [&bytes[..cut], &bytes[cut..]] {
                     skin.feed(part, now, &mut out);
                 }
-                codex.extend_from_slice(bytes);
+                // Where Codex clears a line, only its own columns are cleared.
+                codex.extend_from_slice(if skin.panel > 0 { piece.replace("\x1b[K", "") } else { piece.clone() }.as_bytes());
                 skin.repaint(now, &mut out);
                 skin.typed();
                 assert!(skin.enabled, "seed {seed}: the look broke at {wide}x{tall} on {piece:?}");
@@ -1046,7 +1254,13 @@ mod tests {
                 }
                 let settled = skin.screen.alternate && !skin.screen.in_frame && !skin.screen.cursor_saved && skin.screen.at_rest() && !skin.is_holding();
                 if settled && let Some(i) = first_difference(&skin, &mirror) {
-                    panic!("seed {seed}: {wide}x{tall} cell {},{} is {:?} but should be {:?} after {piece:?}", i % wide, i / wide, mirror.grid.cells[i], skin.shown.cells[i]);
+                    panic!(
+                        "seed {seed}: {wide}x{tall} cell {},{} is {:?} but should be {:?} after {piece:?}",
+                        i % mirror.grid.cols,
+                        i / mirror.grid.cols,
+                        mirror.grid.cells[i],
+                        skin.shown.cells[i]
+                    );
                 }
                 if settled {
                     let ours = |id: &u32| mirror.placed.get(id).map(|placed| (placed.x, placed.y, placed.cols, placed.rows));
@@ -1304,6 +1518,27 @@ mod tests {
 
     /// Light turns to dark and back while Codex keeps drawing for the colors it started with.
     #[test]
+    fn codex_never_wipes_the_cockpit() {
+        let mut skin = Skin::new(200, 40, "auto");
+        skin.panel = 50;
+        let mut out = Vec::new();
+        skin.feed(b"\x1b[?1049h\x1b[5;11Habc\x1b[K\x1b[6;1H\x1b[K\x1b", 1, &mut out);
+        // Also when it is cut in two.
+        skin.feed(b"[7;149Hx\x1b[", 2, &mut out);
+        skin.feed(b"K\x1b[8;151H\x1b[Kz", 3, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "\x1b[?1049h\x1b[5;11Habc\x1b[137X\x1b[6;1H\x1b[150X\x1b[7;149Hx\x1b[1X\x1b[8;151Hz");
+        // Outside its own screen every byte is Codex's.
+        let mut out = Vec::new();
+        skin.feed(b"\x1b[?1049l\x1b[3;170H\x1b[K", 4, &mut out);
+        assert_eq!(out, b"\x1b[?1049l\x1b[3;170H\x1b[K");
+        // Without a cockpit nothing changes.
+        skin.panel = 0;
+        let mut out = Vec::new();
+        skin.feed(b"abc\x1b[K", 4, &mut out);
+        assert_eq!(out, b"abc\x1b[K");
+    }
+
+    #[test]
     fn follows_the_background() {
         let light = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b]10;rgb:1414/1414/1414\x1b\\";
         let screen = format!("\x1b[?1049h\x1b[?2026h\x1b[1;1H\x1b[48;2;33;58;43m{}\x1b[0m\x1b[2;1H• \x1b[38;2;205;214;244mcode\x1b[0m\x1b[?2026l", " ".repeat(60));
@@ -1454,7 +1689,31 @@ mod tests {
         assert!(warned.shown.row(25).iter().all(|cell| cell.is(' ')), "the logo is gone");
         // The model may draw with the same dots.
         let answer = show(&[(4, "\x1b[2m•\x1b[0m The load of today:"), (6, "  ⣀⣤⣶⣿⣿⣶⣤⣀")]);
-        assert!(answer.stage.areas()[3].is_none() && answer.shown.row(6)[2].is('⣀'));
+        assert!(answer.shown.row(6)[2].is('⣀'));
+        let drawing = show(&[(4, "\x1b[2m•\x1b[0m The load of today:"), (25, "      ⣀⣤⣶⣿")]);
+        assert!(drawing.stage.areas()[3].is_none() && drawing.shown.row(25)[6].is('⣀'));
+        // Many tool servers start with the program, and Codex tells about it.
+        let starting =
+            show(&[(4, "\x1b[1m•\x1b[22m Starting MCP servers (3/10): linear, figma \x1b[2m(2s • esc to interrupt)"), (6, "\x1b[2m•\x1b[0m Conversation reverted to this point.")]);
+        assert!(starting.stage.areas()[3].is_some());
+    }
+
+    #[test]
+    fn pictures_come_back_with_you() {
+        let mut skin = new_chat(160, 50, |_| {});
+        let sent = |skin: &mut Skin, now: i64| {
+            let mut out = Vec::new();
+            skin.repaint(now, &mut out);
+            [0, 3].map(|actor| count(&out, &format!("a=T,t=d,f=100,i={},", stage::IDS[actor])))
+        };
+        // It rests, so nothing is sent.
+        assert_eq!((sent(&mut skin, 1_300_000), sent(&mut skin, 1_300_100)), ([0, 0], [0, 0]));
+        // Orca has built the tab again from its text and tells that you are back.
+        skin.come_back();
+        assert_eq!((sent(&mut skin, 1_300_200), sent(&mut skin, 1_300_300)), ([1, 1], [0, 0]));
+        // Without that signal they come after your next letters, never before them.
+        skin.notice(b"a", 1_310_000);
+        assert_eq!((sent(&mut skin, 1_310_010), sent(&mut skin, 1_310_500)), ([0, 0], [1, 1]));
     }
 
     #[test]
@@ -1638,6 +1897,39 @@ mod tests {
             (23, entry("/vim", "Vim keys")),
             (24, entry("/keymap", "keys")),
         ]
+    }
+
+    #[test]
+    fn a_video_leaves_nothing_behind() {
+        let mut skin = at_work(&[], false);
+        let area = (10, 4, 40, 12);
+        skin.player = Player::standing(area);
+        let mut mirror = Screen::new(80, 30);
+        let mut show = |skin: &mut Skin, now: i64| {
+            let mut out = Vec::new();
+            skin.repaint(now, &mut out);
+            mirror.written.fill(false);
+            mirror.feed(&out);
+            (String::from_utf8_lossy(&out).into_owned(), mirror.written.clone())
+        };
+        let (out, _) = show(&mut skin, 1_010_000);
+        assert!(out.contains("i=1836019567"), "the last frame is there");
+        // Its place, wherever that was in the end.
+        let area = skin.player.area().unwrap();
+        skin.player.shut();
+        let (out, written) = show(&mut skin, 1_010_100);
+        assert!(out.contains("a=d,d=I,i=1836019567"));
+        // Orca draws a pattern in every cell that is not written again.
+        for y in area.1..area.1 + area.3 {
+            assert!((area.0..area.0 + area.2).all(|x| written[y * 80 + x]), "row {y} still has the mark of the video");
+        }
+    }
+
+    #[test]
+    fn the_deck_knows_what_the_status_bar_measures() {
+        let skin = at_work(&[(28, "  GPT-6.3 Astra | 7d 11% (1d 5h) | RAM 64% free | ctx 0/872k (3%)")], false);
+        assert_eq!(skin.gauges(), [("7d".to_string(), 11), ("RAM free".to_string(), 64), ("ctx".to_string(), 3)]);
+        assert!(at_work(&[], false).gauges().is_empty());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use unicode_width::UnicodeWidthChar;
 
 use crate::avatar::{self, Avatar};
+use crate::cockpit::{How, Step};
 use crate::color::{Color, Theme};
 use crate::grid::*;
 use crate::line::{Line, duration};
@@ -98,6 +99,8 @@ pub struct Painter {
     pub hud: bool,
     /// How much taller than wide a cell is.
     pub shape: f64,
+    /// The size it last had in the middle of a new chat.
+    pub large_core: Option<(usize, usize)>,
     /// Columns and rows of the large reactor, when there is a place for it, and whether its pictures are drawn.
     pub core_size: Option<(usize, usize)>,
     pub core_ready: bool,
@@ -129,6 +132,12 @@ pub struct Painter {
     pub answer: Option<usize>,
     /// A side chat or another panel of Codex is open.
     pub is_split: bool,
+    /// The tools of the newest turn that are on the screen.
+    pub steps: Vec<Step>,
+    /// The reactor has a place in the cockpit.
+    pub has_cockpit: bool,
+    /// The header of Codex is on the screen, so nothing has scrolled away yet.
+    pub has_header: bool,
     /// The start of the last line of an answer that is still being written.
     pub tail: String,
 }
@@ -136,6 +145,8 @@ pub struct Painter {
 /// Everything one frame needs.
 pub struct Frame<'a> {
     pub source: &'a Grid,
+    /// The columns Codex knows about. What is right of them is ours.
+    pub cols: usize,
     pub text: &'a [Vec<char>],
     pub theme: &'a Theme,
     pub cursor: Cursor,
@@ -173,6 +184,11 @@ fn place(frame: &Frame, out: &mut Grid, pane: Pane, y: usize, x: usize, cells: &
 }
 
 impl Frame<'_> {
+    /// Nothing that could belong to a chat stands here yet.
+    fn is_untouched(&self, pane: Pane, end: usize) -> bool {
+        !(0..end).any(|y| matches!(self.row(pane, y).at(0), '•' | '◦' | '›' | '■' | '✓' | '✗' | '$'))
+    }
+
     fn is_empty_but_dots(&self, pane: Pane, y: usize) -> bool {
         self.cells(pane, y, 0, pane.width).iter().all(|cell| cell.bg.is_none() && cell.width == 1 && (cell.is(' ') || is_dot(cell)))
     }
@@ -201,13 +217,13 @@ impl Frame<'_> {
 
     /// A side chat or an agent list splits the screen with a full-height line. Each part is painted on its own.
     fn panes(&self) -> Vec<Pane> {
-        let Grid { cols, rows, .. } = *self.source;
+        let (cols, rows) = (self.cols, self.source.rows);
         let middle = &self.text[rows / 2];
         let is_cut = |x: usize| middle[x] == '│' && self.text[rows - 1][x] == '│' && self.text.iter().filter(|line| line[x] == '│').count() as f64 >= rows as f64 * 0.8;
         let mut panes = Vec::new();
         let mut from = 0;
         for cut in (0..cols).filter(|&x| is_cut(x)).chain([cols]) {
-            let empty = |x: usize| (0..rows).all(|y| self.text[y][x] == ' ' && self.source.cells[y * cols + x].bg.is_none());
+            let empty = |x: usize| (0..rows).all(|y| self.text[y][x] == ' ' && self.source.cells[y * self.source.cols + x].bg.is_none());
             // Some parts keep an empty column next to the line.
             if from > 0 && cut > from + MIN_PANE && empty(from) {
                 from += 1;
@@ -355,6 +371,8 @@ impl Painter {
         self.needs_you = false;
         self.core_size = None;
         self.tail.clear();
+        self.steps.clear();
+        self.has_header = false;
         self.in_core = false;
         self.question.clear();
         let mut working = false;
@@ -400,7 +418,8 @@ impl Painter {
         let end = menu.unwrap_or(end);
         let core = composer.filter(|_| self.messages.is_empty() && self.core_size.is_none()).and_then(|_| self.core_place(frame, pane, end));
         self.core_size = self.core_size.or(core.map(|(_, _, cols, rows)| (cols, rows)));
-        self.in_core |= core.is_some() || (menu.is_some() && self.motion.is_in_core());
+        self.large_core = self.core_size.or(self.large_core);
+        self.in_core |= (self.has_cockpit && !self.messages.is_empty()) || core.is_some() || (menu.is_some() && self.motion.is_in_core());
         let working = self.chat(frame, out, pane, end, composer.is_some());
         if let Some(place) = core {
             self.core(frame, out, pane, place, end);
@@ -472,6 +491,7 @@ impl Painter {
             self.motion.arrive((0..last).map(|y| frame.row(pane, y).0.to_vec()).collect(), frame.calm);
         }
         self.answer = None;
+        let newest = self.messages.iter().filter(|message| message.0 == pane.left).map(|message| message.3).max().unwrap_or(0);
         let mut y = 0;
         while y < end {
             let first = frame.cell(pane, 0, y);
@@ -487,7 +507,12 @@ impl Painter {
             let i = frame.at(pane, 0, row);
             match line.at(0) {
                 _ if working.is_some_and(|(y, _)| y == row) => self.working(frame, out, pane, row, working.unwrap().1),
-                '•' | '◦' => self.bullet(frame, out, pane, row),
+                '•' | '◦' => {
+                    let step = self.bullet(frame, out, pane, row);
+                    if let Some((how, change)) = step.filter(|_| pane.left == 0 && row > newest) {
+                        self.steps.push(Step { how, words: words(frame, out, pane, row, INPUT_COLUMN), change });
+                    }
+                }
                 '$' if !first.fg.is_none() => out.cells[i].fg = palette.shell,
                 '✓' | '✗' => {
                     match first.fg {
@@ -508,7 +533,16 @@ impl Painter {
                     }
                 }),
                 _ if self.finished(frame, out, pane, row) => {}
-                _ if self.group(frame, out, pane, row, working.is_some()) => {}
+                _ if let Some((how, from)) = self.group(frame, out, pane, row, working.is_some()) => {
+                    if pane.left == 0 && row > newest {
+                        let mut words = words(frame, out, pane, row, from);
+                        let verb = words.iter().position(|cell| cell.is(' ')).unwrap_or(words.len());
+                        for (i, cell) in words.iter_mut().enumerate() {
+                            (cell.fg, cell.at) = (Color::NONE, if i < verb { BOLD } else { 0 });
+                        }
+                        self.steps.push(Step { how, words, change: None });
+                    }
+                }
                 ' ' if line.at(1) == ' ' => {
                     if line.at(2) == '└' && frame.cell(pane, 2, row).has(DIM) {
                         out.cells[i + 2].set('⎿');
@@ -598,11 +632,11 @@ impl Painter {
         write(frame, out, pane, y, 0, &cells, end);
     }
 
-    fn bullet(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, y: usize) {
+    fn bullet(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, y: usize) -> Option<(How, Option<String>)> {
         let palette = &frame.theme.palette;
         let source = frame.cell(pane, 0, y);
         if source.fg.is_none() && !source.has(DIM | BOLD) {
-            return;
+            return None;
         }
         let line = frame.row(pane, y);
         let i = frame.at(pane, 0, y);
@@ -615,13 +649,14 @@ impl Painter {
                 (next.starts("  └ ") || next.starts("  │ ")) && frame.cell(pane, 2, y + 1).has(DIM)
             };
             if let Some(edit) = edit(frame, pane, y) {
-                return edited(frame, out, pane, y, &edit);
+                edited(frame, out, pane, y, &edit);
+                return Some((How::Good, Some(line.slice(edit.name.0, edit.name.1).trimmed())));
             }
             let picture = line.starts("• Viewed image ") && frame.is_dim(pane, y, 15, pane.width);
             let proven = source.fg == GREEN || source.fg == RED || branch || picture;
             if branch && label.starts("Exited (status ") {
                 out.cells[i] = Cell::of(BULLET).fg(palette.bad);
-                return;
+                return Some((How::Bad, None));
             }
             if proven && DONE_TOOLS.iter().any(|tool| label.starts_word(tool)) {
                 out.cells[i].fg = if source.fg.is_none() { palette.good } else { source.fg };
@@ -630,12 +665,12 @@ impl Painter {
                 if !split {
                     ran(frame, out, pane, y);
                 }
-                return;
+                return Some((if source.fg == RED { How::Bad } else { How::Good }, None));
             }
             if !source.has(DIM) && BUSY_TOOLS.iter().any(|tool| label.starts_word(tool)) {
                 out.cells[i].at = 0;
                 out.cells[i].fg = self.motion.shimmer(frame.theme, 0);
-                return;
+                return Some((How::Going, None));
             }
         }
         if source.has(DIM) {
@@ -646,6 +681,7 @@ impl Painter {
             }
         }
         self.prose(frame, out, pane, y);
+        None
     }
 
     /// A thin line in the empty first column ties your message, every step and the answer together. While Codex works, energy runs
@@ -688,7 +724,7 @@ impl Painter {
         let sent = self.messages.iter().filter(|message| message.0 == pane.left).map(|message| message.3).max().unwrap_or(0);
         let Some(y) = working.or(self.answer.filter(|&y| y >= sent)) else { return };
         // It is where you are: with a side chat open, in the one you write in.
-        let is_here = pane.width == frame.source.cols || !frame.cursor.visible || (pane.left..pane.left + pane.width).contains(&frame.cursor.x);
+        let is_here = pane.width == frame.cols || !frame.cursor.visible || (pane.left..pane.left + pane.width).contains(&frame.cursor.x);
         let is_one = is_here && !self.wishes.iter().any(|wish| matches!(wish.look, Look::Face(_)));
         let is_free = frame.cell(pane, 1, y).is(' ') && !frame.cells(pane, y, 0, FACE).iter().any(|cell| cell.has(LOCKED));
         if self.pictures && is_one && is_free {
@@ -726,18 +762,18 @@ impl Painter {
     }
 
     /// Several tool calls folded into one line. A click on it still opens them.
-    fn group(&self, frame: &Frame, out: &mut Grid, pane: Pane, y: usize, busy: bool) -> bool {
+    fn group(&self, frame: &Frame, out: &mut Grid, pane: Pane, y: usize, busy: bool) -> Option<(How, usize)> {
         let line = frame.row(pane, y);
         let x = line.spaces();
         if !(2..=6).contains(&x) || !matches!(line.at(x), '▸' | '▾' | '⌕') || line.at(x + 1) != ' ' {
-            return false;
+            return None;
         }
         // A tool can print such marks too: in its own colors, or below the └ of its call.
         let first = frame.cell(pane, x, y);
         let above = (0..y).rev().map(|y| (y, frame.row(pane, y))).find(|(_, line)| line.spaces() < 4 || line.is_blank());
         let printed = above.is_some_and(|(y, line)| line.starts("  └ ") && frame.cell(pane, 2, y).has(DIM));
         if !first.has(DIM) || !first.fg.is_none() || printed {
-            return false;
+            return None;
         }
         let palette = &frame.theme.palette;
         let start = x + 2;
@@ -761,7 +797,16 @@ impl Painter {
                 cell.at |= BOLD;
             }
         });
-        true
+        // `2 tool calls · Called echo.say` names the newest one.
+        let from = if count.is_empty() { start } else { line.from(start).find(" · ").map_or(start, |at| start + at + 3) };
+        let words = line.from(from).trimmed();
+        let code = words.rsplit_once("(exit ").and_then(|(_, code)| code.strip_suffix(')'));
+        let how = match () {
+            _ if words.split(' ').next().is_some_and(|verb| verb.ends_with("ing")) => How::Going,
+            _ if code.is_some_and(|code| code != "0") => How::Bad,
+            _ => How::Good,
+        };
+        Some((how, from))
     }
 
     /// Calm text colors: bold is bold, italic is italic, code has one color. Code blocks keep their own colors.
@@ -822,6 +867,7 @@ impl Painter {
     }
 
     fn header(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, y: usize, version: &str) -> bool {
+        self.has_header = true;
         let theme = frame.theme;
         let wake = self.motion.wake();
         let codex = format!("Codex {}", version.trim_start_matches('v'));
@@ -884,17 +930,20 @@ impl Painter {
         }
         let y = (all - rows) / 2;
         let around = y - 1..y + rows + 1;
-        // Below the header there may be a warning or a tip, but nothing that belongs to a chat.
-        let is_chat = |y: usize| matches!(frame.row(pane, y).at(0), '•' | '◦' | '›' | '■' | '✓' | '✗' | '$');
-        let is_new = || (0..around.start).find(|&y| frame.header(pane, y).is_some()).is_some_and(|y| !(y + 2..end).any(is_chat));
-        let is_free = around.end <= end && around.clone().all(|y| frame.is_empty_but_dots(pane, y)) && is_new();
+        // Below the header there may be a warning, a tip or the servers that start. It only needs its place in the middle.
+        let is_new = || (0..around.start).any(|y| frame.header(pane, y).is_some());
+        // Dots are Codex's logo as long as nothing else is written. Later they can be a drawing of the model.
+        let is_untouched = frame.is_untouched(pane, end);
+        let is_empty = |y: usize| if is_untouched { frame.is_empty_but_dots(pane, y) } else { frame.row(pane, y).is_blank() && frame.is_empty_but_dots(pane, y) };
+        let is_free = around.end <= end && around.clone().all(is_empty) && is_new();
         is_free.then_some((pane.left + (pane.width - cols) / 2, y, cols, rows))
     }
 
     fn core(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, (x, y, cols, rows): (usize, usize, usize, usize), end: usize) {
         // Codex's logo goes, which is the dots in the empty rows around this place.
-        let above = (0..y).rev().take_while(|&y| frame.is_empty_but_dots(pane, y));
-        for y in above.chain((y..end).take_while(|&y| frame.is_empty_but_dots(pane, y))) {
+        let is_logo = |y: &usize| frame.is_empty_but_dots(pane, *y) && frame.is_untouched(pane, end);
+        let above = (0..y).rev().take_while(is_logo);
+        for y in above.chain((y..end).take_while(is_logo)) {
             for x in 0..pane.width {
                 let i = frame.at(pane, x, y);
                 if is_dot(&frame.source.cells[i]) {
@@ -1214,6 +1263,14 @@ fn selections(frame: &Frame, out: &mut Grid, pane: Pane) {
 }
 
 /// A message you sent: one soft bar instead of a tall box.
+/// What stands in this row from this column on, in our colors.
+fn words(frame: &Frame, out: &Grid, pane: Pane, y: usize, from: usize) -> Vec<Cell> {
+    let at = frame.at(pane, from, y);
+    let cells = &out.cells[at..at + pane.width - from];
+    let size = cells.iter().rposition(|cell| !cell.is(' ')).map_or(0, |x| x + 1);
+    cells[..size].to_vec()
+}
+
 fn sent(frame: &Frame, out: &mut Grid, pane: Pane, block: &Block, shown: f64) {
     let head = (shown * (block.width + 10) as f64) as usize;
     for y in block.start..=block.end {

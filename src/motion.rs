@@ -37,7 +37,9 @@ const TYPED_WIDTH: f64 = 7.0;
 /// It smiles for a moment when the work is done.
 const HAPPY_MS: i64 = 1500;
 const JUST_MS: i64 = 1000;
-const SWING_STEP_MS: i64 = 66;
+/// Pictures change on these beats, all of them at once: a terminal draws everything again for each new one.
+const BEAT: i64 = STEP * 3;
+const WAVE_BEAT: i64 = STEP * 2;
 /// How far its mouth is open, step by step, and how much text has to arrive for it to speak.
 const MOUTH: [u8; 8] = [1, 3, 2, 0, 2, 3, 1, 2];
 const SPEAKS: f64 = 0.04;
@@ -132,7 +134,8 @@ impl Motion {
         if let Some(since) = self.core_since {
             let speed = ((self.core_until - self.now) as f64 / CORE_SLOWS_MS).clamp(0.0, 1.0);
             if self.now - since > CORE_START_MS && !self.is_typing() {
-                self.core_turned += passed * speed / CORE_STEP_MS;
+                let step = if self.is_going() { BEAT as f64 } else { CORE_STEP_MS };
+                self.core_turned += passed * speed / step;
             }
         }
     }
@@ -314,6 +317,10 @@ impl Motion {
             self.core_until = self.now + CORE_START_MS + CORE_TURNS_MS;
             self.now
         });
+        // It never rests while something goes on.
+        if self.is_going() || self.talking || self.hearing.is_some() {
+            self.core_until = self.core_until.max(self.now + CORE_TYPED_MS);
+        }
         if self.now < self.core_until {
             self.keep(STEP * 3);
         }
@@ -371,6 +378,25 @@ impl Motion {
         (age < SIGN && !self.still).then(|| SIGNS[(x * 7 + y * 13) % SIGNS.len()])
     }
 
+    /// When Codex began to work on this.
+    pub fn since(&self) -> Option<i64> {
+        self.working_since
+    }
+
+    /// A light that runs along a line, from 0 at its start to 1 at its end.
+    pub fn sweep(&self, at: f64) -> f64 {
+        if self.still {
+            return 0.0;
+        }
+        let head = (self.now as f64 / 1500.0).fract() * 1.5 - 0.25;
+        (1.0 - (at - head).abs() / 0.16).max(0.0)
+    }
+
+    /// The reactor powers up again, in another place.
+    pub fn restart_core(&mut self) {
+        self.core_since = None;
+    }
+
     pub fn is_in_core(&self) -> bool {
         self.core_since.is_some() && self.moved_at.is_none()
     }
@@ -401,7 +427,7 @@ impl Motion {
         } else {
             0.22 + 0.1 * (time * 2.1).sin() + 0.7 * self.energy
         };
-        Some(((strength * (PULSE_LEVELS - 1) as f64).round() as u8, (self.now / STEP % PULSE_TURN as i64) as u8))
+        Some(((strength * (PULSE_LEVELS - 1) as f64).round() as u8, (self.now / WAVE_BEAT * 2 % PULSE_TURN as i64) as u8))
     }
 
     pub fn talk(&mut self, on: bool, now: i64) {
@@ -427,17 +453,17 @@ impl Motion {
             _ if happy => Eyes::Happy,
             _ => Eyes::Open,
         };
-        let turn = |since: i64| ((self.now - since) / SWING_STEP_MS % 32 * 2) as u8;
+        let turn = |since: i64| ((self.now / BEAT - since / BEAT) % 32 * 2) as u8;
         let hop = if happy && done < 720 { ((done as f64 / 360.0 * std::f64::consts::PI).sin().abs() * 5.0) as i8 } else { 0 };
         let swing = self.going().map_or(if happy { turn(self.settled_at) } else { 0 }, turn);
-        let mouth = if self.talking { MOUTH[(self.now / 99 % 8) as usize] } else { 0 };
+        let mouth = if self.talking { MOUTH[(self.now / BEAT % 8) as usize] } else { 0 };
         Pose { swing, eyes, look, lift: hop, orbit: self.going().map(turn), wake: (wake * 16.0) as u8, mouth }
     }
 
     /// The same moment for the small face. Its mouth moves with the words that arrive.
     pub fn face(&self, asking: bool, thinking: bool) -> Pose {
         let pose = self.pose(asking);
-        let mouth = if self.energy > SPEAKS && !self.still && !thinking { MOUTH[(self.now / 99 % 8) as usize] } else { pose.mouth };
+        let mouth = if self.energy > SPEAKS && !self.still && !thinking { MOUTH[(self.now / BEAT % 8) as usize] } else { pose.mouth };
         Pose { swing: 0, lift: 0, wake: 16, orbit: pose.orbit.filter(|_| thinking), mouth, ..pose }
     }
 

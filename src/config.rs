@@ -20,9 +20,16 @@ pub struct Switch {
     normal: bool,
 }
 
-pub const SWITCHES: [Switch; 8] = [
+pub const SWITCHES: [Switch; 9] = [
     Switch { name: "voice", title: "Voice", short: "hold space, /talk", about: "hold space to talk", normal: true },
     Switch { name: "motion", title: "Motion", short: "everything that moves", about: "animations, fades and the light that follows your typing", normal: true },
+    Switch {
+        name: "cockpit",
+        title: "Cockpit",
+        short: "the right side of a wide window",
+        about: "the right side of a wide window shows the reactor, the gauges, every step and the changed files",
+        normal: true,
+    },
     Switch { name: "hud", title: "Reactor", short: "and the live wave", about: "the reactor on an empty screen and the live wave while Codex works", normal: true },
     Switch {
         name: "sound",

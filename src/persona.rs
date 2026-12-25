@@ -43,8 +43,10 @@ pub fn hello(you: &str, name: &str) -> String {
 }
 
 /// It is your turn.
-pub fn ready(you: &str) -> String {
-    if you.is_empty() { "Yes?".into() } else { format!("Yes, {you}?") }
+pub fn ready(you: &str, now: i64) -> String {
+    let words = ["At your service", "Yes", "I am listening", "Go ahead"][(now / 1000 % 4) as usize];
+    let end = if words == "Yes" { "?" } else { "." };
+    if you.is_empty() { format!("{words}{end}") } else { format!("{words}, {you}{end}") }
 }
 
 /// An answer as it is read out: whole sentences, and not more than you want to listen to.
@@ -151,6 +153,11 @@ mod tests {
         assert_eq!(first_sentence("1. Open the file. 2. Close it."), "1. Open the file.");
         assert_eq!(first_sentence(""), "");
         assert!(greeting("Ada").ends_with(", Ada") && !greeting("").contains(','));
+    }
+
+    #[test]
+    fn answers_when_you_call() {
+        assert_eq!((ready("Ada", 0), ready("Ada", 1000), ready("", 3000)), ("At your service, Ada.".into(), "Yes, Ada?".into(), "Go ahead.".into()));
     }
 
     #[test]

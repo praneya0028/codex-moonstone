@@ -68,6 +68,14 @@ pub fn mouse(part: &[u8]) -> Option<Mouse> {
     matches!(last, b'M' | b'm').then_some(Mouse { button, down: last == b'M', x: (x as usize).checked_sub(1)?, y: (y as usize).checked_sub(1)? })
 }
 
+/// A mouse report for a program that knows fewer columns than the window has. Nothing is left of a click outside of them, but letting
+/// go, dragging and the wheel still count at the edge.
+pub fn within(part: &[u8], cols: usize) -> Option<Vec<u8>> {
+    let Some(Mouse { button, down, x, y }) = mouse(part).filter(|mouse| mouse.x >= cols) else { return Some(part.into()) };
+    let is_click = down && button < 32;
+    (!is_click).then(|| format!("\x1b[<{button};{};{}{}", cols.min(x), y + 1, if down { 'M' } else { 'm' }).into_bytes())
+}
+
 /// Letting a key go, which some terminals report.
 pub fn is_release(part: &[u8]) -> bool {
     csi(part).is_some_and(|(body, last)| body.ends_with(b":3") && !matches!(last, b'M' | b'm'))
@@ -117,19 +125,33 @@ pub fn is_escape(input: &[u8]) -> bool {
     parts.iter().any(pressed) && parts.iter().all(|part| pressed(part) || *part == b"\x1b[27;1:3u")
 }
 
+/// One press of a key, in any of the ways terminals send it. Letting it go may come along in the same read.
+fn is_press(input: &[u8], plain: &[u8], code: &str, modifier: &str) -> bool {
+    let pressed = |part: &[u8]| {
+        let Some((body, b'u')) = csi(part) else { return part == plain };
+        let mut fields = std::str::from_utf8(body).unwrap_or_default().split(';');
+        let key = fields.next().unwrap_or_default().split(':').next();
+        let mut event = fields.next().unwrap_or_default().split(':');
+        let held = event.next().filter(|held| !held.is_empty()).unwrap_or("1");
+        key == Some(code) && held == modifier && event.next() != Some("3")
+    };
+    let parts = parts(input);
+    parts.iter().filter(|part| pressed(part)).count() == 1 && parts.iter().all(|part| pressed(part) || is_release(part))
+}
+
 /// Enter on its own, without modifiers.
 pub fn is_enter(input: &[u8]) -> bool {
-    matches!(input, b"\r" | b"\x1b[13u" | b"\x1b[13;1u" | b"\x1b[13;1:1u")
+    is_press(input, b"\r", "13", "1")
 }
 
 /// Ctrl+K, which opens the deck.
 pub fn is_deck(input: &[u8]) -> bool {
-    matches!(input, b"\x0b" | b"\x1b[107;5u" | b"\x1b[107;5:1u")
+    is_press(input, b"\x0b", "107", "5")
 }
 
 /// Ctrl+C on its own.
 pub fn is_interrupt(input: &[u8]) -> bool {
-    matches!(input, b"\x03" | b"\x1b[99;5u" | b"\x1b[99;5:1u")
+    is_press(input, b"\x03", "99", "5")
 }
 
 /// Ctrl+Z, anywhere in what was typed.
@@ -183,6 +205,29 @@ mod tests {
         assert_eq!(spaces(b"\x1b[32;1:2u"), Some(1));
         assert_eq!(spaces(b" a"), None);
         assert!(is_space_release(b"\x1b[32;1:3u"));
+    }
+
+    #[test]
+    fn clicks_next_to_codex_are_not_for_it() {
+        let within = |part: &str| within(part.as_bytes(), 100).map(|part| String::from_utf8(part).unwrap());
+        assert_eq!(within("\x1b[<0;100;5M").as_deref(), Some("\x1b[<0;100;5M"));
+        assert_eq!(within("\x1b[<0;101;5M"), None);
+        // A selection that ends outside, and the wheel.
+        assert_eq!(within("\x1b[<0;140;5m").as_deref(), Some("\x1b[<0;100;5m"));
+        assert_eq!((within("\x1b[<32;140;5M").as_deref(), within("\x1b[<65;140;5M").as_deref()), (Some("\x1b[<32;100;5M"), Some("\x1b[<65;100;5M")));
+        assert_eq!(within("a").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn enter_in_every_spelling() {
+        for enter in [&b"\r"[..], b"\r\x1b[13;1:3u", b"\x1b[13u", b"\x1b[13;1u", b"\x1b[13;1:1u\x1b[13;1:3u", b"\x1b[13;;13u"] {
+            assert!(is_enter(enter), "{enter:?}");
+        }
+        for other in [&b"\x1b[13;1:3u"[..], b"\x1b[13;2u", b"a\r", b"\r\r", b"\n", b""] {
+            assert!(!is_enter(other), "{other:?}");
+        }
+        assert!(is_deck(b"\x0b\x1b[107;5:3u") && is_deck(b"\x1b[107;5:1u") && !is_deck(b"k") && !is_deck(b"\x1b[107u"));
+        assert!(is_interrupt(b"\x03") && is_interrupt(b"\x1b[99;5:1u\x1b[99;5:3u") && !is_interrupt(b"\x1b[99;5:3u"));
     }
 
     #[test]

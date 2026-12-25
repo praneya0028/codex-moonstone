@@ -42,7 +42,7 @@ pub fn picture(input: &[u8]) -> Option<Paste> {
     if text.is_empty() {
         return Some(Paste { send: TAKE_PICTURE.into(), files: Vec::new() });
     }
-    let found = files(text, is_picture).or_else(|| copied_file(text.trim()).map(|file| vec![file]))?;
+    let found = files(text, is_picture).or_else(|| copied_file(text.trim(), is_picture).map(|file| vec![file]))?;
     let simple = found.len() == 1 && !text.trim().contains([' ', '\t', '\n', '\'', '\u{202f}']) && !is(&found[0], &FOREIGN);
     let files: Vec<PathBuf> = found.into_iter().map(|file| if is(&file, &FOREIGN) { converted(&file).unwrap_or(file) } else { file }).collect();
     let send = if simple { input.to_vec() } else { files.iter().flat_map(|file| [START, &quoted(file), END].concat()).collect() };
@@ -53,10 +53,20 @@ fn is(file: &Path, kinds: &[&str]) -> bool {
     file.extension().and_then(|kind| kind.to_str()).is_some_and(|kind| kinds.contains(&kind.to_lowercase().as_str()))
 }
 
-/// The video in a paste or a drop, however its path is written.
-pub fn video(input: &[u8]) -> Option<PathBuf> {
+/// A paste or a drop that is one video, however its path is written. A file copied in the Finder comes with its name only, so Codex
+/// gets the whole path.
+pub fn video(input: &[u8]) -> Option<Paste> {
     let text = std::str::from_utf8(input.strip_prefix(START)?.strip_suffix(END)?).ok()?;
-    files(text, is_video)?.into_iter().next()
+    let one = |file: PathBuf, send: Vec<u8>| Paste { send, files: vec![file] };
+    match video_at(text) {
+        Some(file) => Some(one(file, input.to_vec())),
+        None => copied_file(text.trim(), is_video).map(|file| one(file.clone(), [START, &quoted(&file), END].concat())),
+    }
+}
+
+/// The video at a path that was typed, pasted or dropped.
+pub fn video_at(text: &str) -> Option<PathBuf> {
+    files(text, is_video).filter(|files| files.len() == 1)?.pop()
 }
 
 pub fn is_video(file: &Path) -> bool {
@@ -124,8 +134,8 @@ fn quoted(file: &Path) -> Vec<u8> {
 }
 
 /// Copying a file in the Finder puts only its name on the clipboard as text. The Mac still knows which file it was.
-fn copied_file(name: &str) -> Option<PathBuf> {
-    if name.contains(['/', '\n']) || !(is(Path::new(name), &PICTURES) || is(Path::new(name), &FOREIGN)) {
+fn copied_file(name: &str, is_wanted: fn(&Path) -> bool) -> Option<PathBuf> {
+    if name.contains(['/', '\n']) || ![&PICTURES[..], &FOREIGN, &VIDEOS].iter().any(|kinds| is(Path::new(name), kinds)) {
         return None;
     }
     let script = std::env::var("MOONSTONE_COPIED_FILE")
@@ -133,7 +143,7 @@ fn copied_file(name: &str) -> Option<PathBuf> {
         .unwrap_or_else(|_| ["/usr/bin/osascript", "-e", "try", "-e", "POSIX path of (the clipboard as «class furl»)", "-e", "end try"].map(String::from).into());
     let answer = Command::new(&script[0]).args(&script[1..]).output().ok()?.stdout;
     let file = PathBuf::from(String::from_utf8(answer).ok()?.trim_end_matches('\n'));
-    (file.file_name()?.to_str()? == name && is_picture(&file)).then_some(file)
+    (file.file_name()?.to_str()? == name && is_wanted(&file)).then_some(file)
 }
 
 /// Turns the picture the way the camera was held and makes it smaller when it is longer than `size`.

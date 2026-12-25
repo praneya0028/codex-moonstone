@@ -23,3 +23,4 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && cargo build --release --locked
       - run: MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
       - run: PICTURES=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
+      - run: PICTURES=1 COCKPIT=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh

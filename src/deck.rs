@@ -25,12 +25,17 @@ const OPENS_MS: f64 = 260.0;
 const BEHIND: f64 = 0.62;
 const CHOSEN: f64 = 0.16;
 const LONGEST: usize = 30;
+/// How many gauges there are at most, and how long each one is.
+const GAUGES: usize = 3;
+const GAUGE: usize = 10;
 
 /// What a row of the deck does.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     /// Opens a side chat, or goes to the one that is open.
     Side,
+    /// Goes to your earlier messages.
+    Rewind,
     /// Types a command of Codex and sends it.
     Command(&'static str),
     Talk,
@@ -70,21 +75,35 @@ const fn next(name: &'static str, about: &'static str, key: &'static str, act: A
     Row { name: Cow::Borrowed(name), about, key, act, gap: true }
 }
 
-const MAIN: [Row; 14] = [
+/// What you need every day, the most used first.
+const MAIN: [Row; 15] = [
     row("Ask on the side", "a second chat, right next to this one", "/side", Act::Side),
     row("Talk", "live and out loud, hands-free", "/talk", Act::Talk),
-    row("Plan first", "a plan before anything changes", "/plan", Act::Command("/plan")),
-    next("Agents", "everything that is running", "/agents", Act::Command("/agents")),
-    row("Earlier chats", "go on where you stopped", "/resume", Act::Command("/resume")),
-    row("New chat", "a clean start", "/new", Act::Command("/new")),
-    next("What changed", "the changes in your files", "/diff", Act::Command("/diff")),
-    row("Review", "find problems in the changes", "/review", Act::Command("/review")),
-    row("Copy the answer", "to the clipboard", "/copy", Act::Command("/copy")),
     row("Play a video", "right here, with its sound", "/play", Act::Page(Page::Videos)),
     next("Model", "which one, and how hard it thinks", "/model", Act::Command("/model")),
-    row("Theme", "five kinds of light", "›", Act::Page(Page::Themes)),
+    row("Go back", "change an earlier message", "esc esc", Act::Rewind),
+    row("New chat", "a clean start", "/new", Act::Command("/new")),
+    row("Earlier chats", "go on where you stopped", "/resume", Act::Command("/resume")),
+    row("Make room", "sum the chat up, so it can go on", "/compact", Act::Command("/compact")),
+    row("Rename", "give this chat a name", "/rename", Act::Command("/rename")),
+    next("What changed", "the changes in your files", "/diff", Act::Command("/diff")),
+    row("Review", "find problems in the changes", "/review", Act::Command("/review")),
+    row("Agents", "everything that is running", "/agents", Act::Command("/agents")),
+    next("Theme", "five kinds of light", "›", Act::Page(Page::Themes)),
     row("Companion", "who works with you", "›", Act::Page(Page::Companions)),
     row("Switches", "voice, sounds, motion and more", "›", Act::Page(Page::Switches)),
+];
+
+/// These only show up when you type for them.
+const MORE: [Row; 8] = [
+    row("Plan", "a plan before anything changes", "/plan", Act::Command("/plan")),
+    row("Goal", "a goal for a long task", "/goal", Act::Command("/goal")),
+    row("Status", "this chat, its model and its limits", "/status", Act::Command("/status")),
+    row("Permissions", "what Codex may do without asking", "/permissions", Act::Command("/permissions")),
+    row("Tools", "the MCP servers and their tools", "/mcp", Act::Command("/mcp")),
+    row("Branch off", "the same chat a second time", "/fork", Act::Command("/fork")),
+    row("Recap", "what happened so far, in short", "/recap", Act::Command("/recap")),
+    row("Copy", "the last answer, to the clipboard", "/copy", Act::Command("/copy")),
 ];
 
 struct Open {
@@ -111,6 +130,10 @@ pub struct Deck {
     pub on: Vec<bool>,
     /// The videos in the folder you work in.
     pub videos: Vec<PathBuf>,
+    /// A conversation is going on, so the same row ends it.
+    pub talks: bool,
+    /// What the status bar measures, in percent.
+    pub gauges: Vec<(String, u8)>,
 }
 
 impl Deck {
@@ -143,8 +166,9 @@ impl Deck {
 
     fn rows(&self) -> Vec<Row> {
         let Some(open) = &self.open else { return Vec::new() };
-        let all: Vec<Row> = match open.page {
-            Page::Main => MAIN.into_iter().collect(),
+        let mut all: Vec<Row> = match open.page {
+            Page::Main if open.words.is_empty() => MAIN.into_iter().collect(),
+            Page::Main => MAIN.into_iter().chain(MORE).collect(),
             Page::Themes => THEMES.iter().map(|theme| row(theme.name, theme.about, "", Act::Keep("theme", theme.name))).collect(),
             Page::Companions => AVATARS.iter().map(|avatar| row(avatar.name, "", "", Act::Keep("avatar", avatar.name))).collect(),
             Page::Videos => self
@@ -154,6 +178,9 @@ impl Deck {
                 .collect(),
             Page::Switches => SWITCHES.iter().map(|switch| row(switch.title, switch.short, "", Act::Flip(switch.name))).collect(),
         };
+        if let Some(row) = all.iter_mut().find(|row| row.act == Act::Talk).filter(|_| self.talks) {
+            (row.name, row.about, row.key) = (Cow::Borrowed("Stop talking"), "the microphone goes off", "esc");
+        }
         let words = open.words.to_lowercase();
         let is_wanted = |row: &Row| words.split_whitespace().all(|word| [&*row.name, row.about, row.key].iter().any(|text| text.to_lowercase().contains(word)));
         let mut found: Vec<Row> = all.into_iter().filter(is_wanted).collect();
@@ -359,6 +386,23 @@ impl Deck {
         let typed = put(beside + mark, top + 5, &open.words, plain, 0.0);
         put(beside + mark + typed, top + 5, "▏", plain.fg(palette.menu), 0.1);
 
+        // The same numbers as in the status bar, as lines of light.
+        let mut x = left + WORDS;
+        for (name, percent) in self.gauges.iter().take(GAUGES) {
+            let size = name.chars().count() + GAUGE + 6;
+            if x + size + 2 > left + wide {
+                break;
+            }
+            let at = x + put(x, top + 6, &format!("{name} "), quiet, 0.2);
+            let full = (*percent as usize * GAUGE).div_ceil(100);
+            for i in 0..GAUGE {
+                let color = if i < full { theme.glow(i as f64 / GAUGE as f64 * 0.5) } else { palette.rule };
+                put(at + i, top + 6, if i < full { "━" } else { "─" }, plain.fg(color), 0.2);
+            }
+            put(at + GAUGE, top + 6, &format!(" {percent}%"), quiet, 0.2);
+            x += size + 3;
+        }
+
         // The lines of the list, with its gaps when nothing is left out.
         let gaps = open.words.is_empty();
         let list: Vec<Option<usize>> = rows.iter().enumerate().flat_map(|(i, row)| [(gaps && row.gap).then_some(None), Some(Some(i))]).flatten().collect();
@@ -448,6 +492,18 @@ mod tests {
         deck
     }
 
+    #[test]
+    fn no_text_is_cut() {
+        for page in [Page::Main, Page::Themes, Page::Companions, Page::Switches] {
+            let mut deck = deck();
+            deck.show(page, 1_000);
+            let (mut canvas, mut screen) = (Grid::new(120, 50), Screen::new(120, 50));
+            deck.paint(&mut canvas, &mut screen, &Theme::named(""), &Motion::default(), "Ada", 9_000);
+            assert!((0..50).all(|y| canvas.row(y).iter().all(|cell| !cell.is('…'))));
+        }
+        assert!(MORE.iter().all(|row| row.about.chars().count() + row.key.chars().count() <= 44));
+    }
+
     fn press(deck: &mut Deck, keys: &[&[u8]]) -> Vec<Act> {
         keys.iter().flat_map(|key| deck.handle(key, 2_000)).collect()
     }
@@ -459,9 +515,15 @@ mod tests {
             press(&mut deck, &words.bytes().map(|byte| [byte]).collect::<Vec<_>>().iter().map(|key| &key[..]).collect::<Vec<_>>());
             deck.rows().iter().map(|row| row.name.to_string()).collect::<Vec<_>>()
         };
-        assert_eq!(names("re")[0], "Review");
+        assert_eq!((names("re")[0].as_str(), names("rev")[0].as_str()), ("Rename", "Review"));
         assert_eq!(names("side")[0], "Ask on the side");
         assert_eq!(names("resume")[0], "Earlier chats");
+        assert_eq!((names("rew").len(), names("esc")[0].as_str(), names("mo")[0].as_str()), (0, "Go back", "Model"));
+        let mut talking = deck();
+        talking.talks = true;
+        assert_eq!((talking.rows()[1].name.as_ref(), talking.rows()[1].key), ("Stop talking", "esc"));
+        // What is rare only shows up when you ask for it.
+        assert!(names("copy") == ["Copy"] && !names("").contains(&"Copy".to_string()));
         assert!(names("zzz").is_empty());
         // Nothing to go to: Enter does nothing and it stays open.
         let mut deck = deck();

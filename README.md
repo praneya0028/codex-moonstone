@@ -2,9 +2,9 @@
 
 # Moonstone
 
-**Your own Jarvis for the OpenAI Codex CLI.**
+**Meet Rock (Jarvis style), your assistant for the OpenAI Codex CLI.**
 
-An assistant with a face and a voice, pictures you can open, a live view of what is happening.<br>
+A cockpit next to your chat, a face and a voice, pictures and video in the terminal.<br>
 Underneath it is the real Codex, unchanged.
 
 [![Moonstone in 63 seconds](docs/moonstone.gif)](docs/moonstone.mp4)
@@ -34,6 +34,19 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 
 ## What it can do
 
+### A cockpit next to your chat
+
+![The cockpit](docs/cockpit.png)
+
+In a wide window the right side belongs to Rock. You always see what is going on, also when the chat has scrolled on:
+
+- **The state** at the top: ready, at work and for how long, needs you, listening, speaking
+- **Systems:** the branch, the free memory, how full the context is and your limits, as lines of light that warn you
+- **Every step** of this turn, also those that have left the screen, with the ones that failed
+- **The files that changed**
+
+It needs 150 columns and 28 rows. In a smaller window Codex has all of it. `Ctrl+K`, Switches, Cockpit turns it off.
+
 ### One key for everything
 
 ![The deck](docs/deck.png)
@@ -41,7 +54,8 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 Press `Ctrl+K` in an empty box, or click on Rock. The deck opens over your chat with everything you can do, in plain words. Type two letters and press enter.
 
 - **A side chat** next to your chat, and back again with the same two keys. Rock goes where you are
-- Talk, plan, agents, earlier chats, changes, review, model
+- Talk, play a video, model, go back, new chat, earlier chats, make room, rename, what changed, review, agents
+- Less common commands appear when you type them, like `/plan`, `/mcp` or `/copy`
 - **Themes, companions and all switches**, live. You see each one while you go through the list, and Esc takes it back
 
 It uses Codex's own commands, so everything behaves as you know it. The command stands on the right, for next time. When Codex has a question for you, the deck closes at once.
@@ -52,7 +66,7 @@ It uses Codex's own commands, so everything behaves as you know it. The command 
 
 ![The reactor on an empty chat](docs/start.png)
 
-It wakes up in a reactor with four real facts around it: the model, the branch or folder, the free memory and whether you can talk to it. With your first message it moves next to the title and stays with you.
+It wakes up in a reactor with four real facts around it: the model, the branch or folder, the free memory and whether you can talk to it. With your first message it moves into the cockpit, or next to the title in a smaller window, and stays with you.
 
 Its small face is in the chat too. It thinks on the busy line, then it moves to the answer and speaks along while the words arrive. It opens its eyes wide when Codex needs a decision and smiles when the work is done. Its name is Rock. Yours can have another one:
 
@@ -72,17 +86,16 @@ Words flow in behind a point of light and settle. When the work is done, nothing
 
 Type `/talk` and press enter. That is all.
 
-1. It says "Yes?" and listens. The dot is red while the microphone is open
+1. It answers "At your service" and listens. The dot is red while the microphone is open
 2. You speak. When you pause, your words are sent
 3. Codex works as always, with all its tools
 4. It reads the answer to you, without code and tables, and listens again
 
-Space interrupts it. Esc ends the conversation, and so does typing or saying "goodbye". Permission questions are read to you, but only a key can answer them.
+Space interrupts it. **Esc ends the conversation**, and so does typing, saying "goodbye" or "Stop talking" in the deck. To have no voice at all, switch off Voice in the deck. Permission questions are read to you, but only a key can answer them.
 
 It needs macOS 26 and costs nothing extra: your voice becomes text on your Mac, and Codex gets it like a typed message. Codex has a voice of its own as well, `/voice`. That one is a service of OpenAI and works as before.
 
 ### It talks when you are away
-
 
 ```sh
 moonstone set speak on
@@ -110,7 +123,7 @@ Hold space and speak (macOS 26). The words appear in gray while you talk and lan
 
 ![A video in the terminal](docs/video.png)
 
-Type `/play` and drop a video, or take one from the folder you work in. It plays right there, with its sound. Space stops it, `←` `→` jump five seconds, a click on the line goes to that place, Esc closes it. Good for a screen recording of a bug or of what Codex has just built.
+Paste or drop a video and it plays right there, with its sound. The path stays in the box, so Codex can work with the file. `/play` shows the last ones and those in your folder, and `/play` with a path behind it plays that one. Space stops it, `←` `→` jump five seconds, a click on the line goes to that place, Esc closes it. Good for a screen recording of a bug or of what Codex has just built.
 
 It needs [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`) and a terminal with pictures.
 
@@ -177,6 +190,19 @@ moonstone                # go
 
 Everything you know from Codex works the same: `moonstone resume`, `moonstone "fix the tests"`, `moonstone --model ...`, `/model`, `/review` and so on. Whatever Moonstone does not know goes straight to Codex.
 
+## Terminals
+
+Everything works in every terminal with full color. Only the pictures need more:
+
+| Terminal | What you see |
+| --- | --- |
+| Orca, kitty, Ghostty, WezTerm | everything, with the reactor, the faces, thumbnails and video |
+| iTerm2, VS Code, Warp and others with full color | the same look, cockpit, deck and voice. Rock is drawn with blocks and the reactor, large pictures and video are left out |
+| tmux, Zellij, screen and SSH | the same, so nothing heavy has to travel |
+| without full color | plain Codex |
+
+It is used every day in Orca. kitty, Ghostty and WezTerm get their pictures in the same way, but have not been tried as long. If something looks wrong there, `MOONSTONE_PICTURES=0 moonstone` turns the pictures off. Please [tell me](https://github.com/praneya0028/codex-moonstone/issues) about it.
+
 ## Commands
 
 | Command | What it does |
@@ -184,7 +210,7 @@ Everything you know from Codex works the same: `moonstone resume`, `moonstone "f
 | `moonstone` | Codex with this look. All of Codex's own arguments work |
 | `/talk`, typed in the box | starts a live conversation |
 | `/deck`, typed in the box | opens the deck, like `Ctrl+K` |
-| `/play`, typed in the box | plays a video |
+| `/play`, with or without a path | plays a video |
 | `moonstone setup` | adds the status bar and stops the jump at the end of a turn, `--undo` removes both |
 | `moonstone settings` | shows every setting |
 | `moonstone set <name> <value>` | changes one |
@@ -203,7 +229,8 @@ Change them in the deck and they work at once. They live in `~/.config/moonstone
 | `name` | `Rock` | what your assistant is called |
 | `you` | your first name | what it calls you |
 | `speaker` | `Daniel` | the system voice it speaks with |
-| `hud` | on | the reactor on an empty screen, the track and the live wave |
+| `cockpit` | on | the right side of a wide window |
+| `hud` | on | the reactor, the track and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
 | `voice` | on | hold space to talk, and `/talk` |
 | `speak` | off | your assistant talks to you |
@@ -249,14 +276,16 @@ All keys of Codex stay as they are. These are new:
    models, tools, MCP servers
 ```
 
-Moonstone starts the `codex` you have installed in a terminal of its own and passes every byte through unchanged, in both directions. Right after Codex finishes drawing a frame, Moonstone paints a few cells on top: the lines around the input, colors, a label here and there. Codex never knows.
+Moonstone starts the `codex` you have installed in a terminal of its own and passes its bytes through, in both directions. Right after Codex finishes drawing a frame, Moonstone paints a few cells on top: the lines around the input, colors, a label here and there. Codex never knows.
+
+With the cockpit open, Codex is told that the window is narrower. Then two things are cut at its edge: where Codex clears a line it only clears its own columns, and a click in the cockpit does not reach it. An editor that Codex opens has the whole window.
 
 That is also why updates are safe. Moonstone contains no Codex code. If a new Codex draws something Moonstone does not recognise, you simply see Codex's own look for that part.
 
 Three rules keep it honest:
 
 1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor, the track and the wave use empty space only and go away when text comes. The small face takes the place of the dot in front of an answer. New text needs up to half a second to settle, then it stands there exactly as Codex wrote it.
-2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above, what you do in a panel of Moonstone and what you have switched on yourself.
+2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above, what you do in a panel or in the cockpit and what you have switched on yourself.
 3. **If anything goes wrong inside Moonstone, its look switches off** and Codex carries on.
 
 ## Is it safe?
@@ -282,9 +311,9 @@ Measured on a Mac with Codex 0.180.0 in a window of 211 by 63:
 | | Codex | Moonstone |
 | --- | --- | --- |
 | from the start until you can type | about 100 ms | about 105 ms |
-| from a key to its letter | 6.0 ms | 5.5 ms |
+| from a key to its letter | 3.5 ms | 3.7 ms |
 
-It is one program of 1.4 megabytes and uses about 25 MB of memory. While nothing moves it does nothing at all. Typing takes the same time while Codex works. As long as you type the pictures hold still, so a letter never waits behind one.
+It is one program of 1.4 megabytes and uses about 30 MB of memory. While nothing moves it does nothing at all. Typing takes the same time while Codex works. As long as you type the pictures hold still, so a letter never waits behind one.
 
 ## Tests
 
@@ -310,6 +339,7 @@ Case 43615 is known to fail: a Hindi letter group on the last column of the wind
 tests/check.sh                 # everything
 tests/check.sh tools input     # some groups, see tests/steps
 PICTURES=1 tests/check.sh      # with the pictures on
+COCKPIT=1 tests/check.sh       # next to the cockpit
 ```
 
 It runs `codex` and `moonstone` with the same keys and compares every screen, every cursor and every request to the model. A [workflow](.github/workflows/codex.yml) runs it with the newest Codex. You can run it after an update too. The end looks like this:
@@ -326,7 +356,11 @@ Before you send a change, also run `cargo fmt --check` and `cargo clippy --all-t
 
 **It looks like plain Codex.** The terminal has no full color. Check that `echo $COLORTERM` says `truecolor`.
 
-**There is no reactor.** It needs an empty new chat, at least 28 rows and a terminal with pictures. `moonstone set hud on` switches it on.
+**There is no reactor.** It needs a terminal with pictures and at least 28 rows, 40 for the one in the cockpit. `moonstone set hud on` switches it on.
+
+**There is no cockpit.** It needs a window of at least 150 columns and 28 rows. A smaller font makes room.
+
+**I have updated and nothing is new.** An open session keeps the version it was started with. Open a new tab and start `moonstone` again. Your computer does not have to restart.
 
 **There is no status bar.** Run `moonstone setup` and open a new tab.
 
@@ -364,7 +398,7 @@ One small Rust program without a framework. Every file does one thing:
 | `src/motion.rs` | everything that moves and when it stops |
 | `src/sprite.rs`, `src/stage.rs` | draws the pictures and puts them on the terminal |
 | `src/hud.rs`, `src/persona.rs` | the facts around the reactor, the greeting and the voice |
-| `src/deck.rs` | the panel behind `Ctrl+K` |
+| `src/cockpit.rs`, `src/deck.rs` | the cockpit and the panel behind `Ctrl+K` |
 | `src/pictures.rs`, `src/paste.rs`, `src/player.rs` | attached pictures and video |
 | `src/voice.rs`, `src/voice/live.rs`, `voice/moonstone-voice.swift` | talking, and the live conversation |
 | `src/recall.rs`, `src/keys.rs`, `src/answers.rs` | old prompts, keys, answers of the terminal |

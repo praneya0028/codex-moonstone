@@ -7,12 +7,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::answers::Answers;
 use crate::avatar::Avatar;
+use crate::cockpit;
 use crate::config::{self, Config};
 use crate::deck::{Act, Page};
 use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
-use crate::skin::{PLAY, Skin, TALK};
+use crate::skin::{ELSEWHERE, PLAY, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
 use crate::voice::{Room, Voice};
@@ -36,10 +37,15 @@ const STOPPED_MS: i64 = 3000;
 const NO_KEY: &[u8] = b"\x1b[57376u";
 /// Ctrl+/, with which Codex goes from the main chat to the side chat and back.
 const SWITCH_SIDE: &[u8] = b"\x1b[47;5u";
+/// Esc twice, with which Codex goes to your earlier messages.
+const GO_BACK: &[u8] = b"\x1b[27u\x1b[27u";
 /// One more Esc directly after that is only haste. In the empty box it would start to change an old message.
 const HASTE_MS: i64 = 500;
 const COMMAND_MS: i64 = 2000;
 const REST_MS: i64 = 700;
+const MOST_SEEN: usize = 4;
+/// Codex keeps a draft that Ctrl+C clears. In an empty box the same key would close it, so there is always a space.
+const CLEAR_BOX: &[u8] = b"\x1b[F\x1b[200~ \x1b[201~\x03";
 const CLEARED: &str = "cleared · ↑ brings it back";
 
 /// Milliseconds that only ever go forward, also when the clock of the computer is set back.
@@ -91,6 +97,8 @@ struct App {
     /// A command from the deck that Codex has in its box soon, and until when to wait for that.
     command: Option<(&'static str, i64)>,
     rests_until: i64,
+    /// The videos you saw last.
+    seen: Vec<PathBuf>,
 }
 
 /// Runs Codex under the look and returns its exit code.
@@ -98,10 +106,13 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     std::panic::set_hook(Box::new(|_| {}));
     let size = pty::size();
     let signals = pty::signals()?;
-    let child = pty::spawn(program, args, size)?;
+    let is_inline = args.iter().any(|arg| arg == "--no-alt-screen");
+    let panel = if look && !is_inline { panel(config, size) } else { 0 };
+    let child = pty::spawn(program, args, narrow(size, panel))?;
     let raw = Raw::new()?;
     let mut skin = Skin::new(size.ws_col as usize, size.ws_row as usize, &config.theme);
     skin.enabled = look;
+    skin.panel = panel;
     skin.pictures.cell = cell_size(size);
     skin.painter.motion.still = !config.is_on("motion");
     skin.painter.zen = config.is_on("zen");
@@ -147,6 +158,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         helper,
         command: None,
         rests_until: 0,
+        seen: Vec::new(),
     };
     // Whatever fails in our own code, the session goes on. From then on it is Codex and nothing else.
     let code = loop {
@@ -219,6 +231,7 @@ impl App {
         self.speaker.live = false;
         self.skin.player.shut();
         (self.frame_at, self.esc_until) = (None, None);
+        self.fit();
     }
 
     fn print(&mut self, mut bytes: &[u8]) {
@@ -290,6 +303,8 @@ impl App {
                     b"\x1b[I" => {
                         self.here = Some(true);
                         self.ask_colors(time);
+                        self.skin.come_back();
+                        self.repaint(time);
                     }
                     b"\x1b[O" => self.here = Some(false),
                     b"\r" => self.skin.pictures.send(&self.skin.screen, self.skin.composer),
@@ -299,7 +314,13 @@ impl App {
             if self.is_for_deck(key, time) {
                 return self.repaint(time);
             }
-            (rest, changed) = self.skin.pictures.handle(key, time);
+            // What happens in the cockpit is not for Codex.
+            let cols = self.skin.screen.grid.cols - self.skin.panel;
+            let all = [&self.tail[..], key].concat();
+            let has = |what: &[u8]| find(&all, what).is_some();
+            let is_mouse = self.skin.panel > 0 && !self.skin.pictures.is_open() && has(b"\x1b[<") && !has(paste::START);
+            let inside = if is_mouse { keys::parts(key).into_iter().filter_map(|part| keys::within(part, cols)).flatten().collect() } else { key.to_vec() };
+            (rest, changed) = self.skin.pictures.handle(&inside, time);
             if changed {
                 self.repaint(time);
             }
@@ -319,6 +340,15 @@ impl App {
             self.skin.pictures.pasted(paste.files, time);
             return self.input.extend_from_slice(&paste.send);
         }
+        if !self.pasting
+            && self.skin.composer.is_some()
+            && let Some(paste) = paste::video(key)
+        {
+            // Codex gets the path, and you see the video.
+            self.voice.take_over(&mut self.skin, time);
+            self.input.extend_from_slice(&paste.send);
+            return self.play(paste.files, time);
+        }
         if self.is_pasting(key) {
             self.voice.take_over(&mut self.skin, time);
             self.recall.before(key, &self.skin, time, &mut self.input);
@@ -332,6 +362,19 @@ impl App {
                 return self.talk(time);
             }
             self.open_deck(if command == PLAY { Page::Videos } else { Page::Main }, time);
+            return self.repaint(time);
+        }
+        if keys::is_enter(key)
+            && let Some(paths) = self.skin.asked_video()
+        {
+            self.input.extend_from_slice(CLEAR_BOX);
+            match paths.iter().find_map(|path| paste::video_at(path)) {
+                Some(file) => self.play(vec![file], time),
+                None => {
+                    self.voice.note("there is no video at that place", time);
+                    self.open_deck(Page::Videos, time);
+                }
+            }
             return self.repaint(time);
         }
         if self.voice.handle(key, &mut self.skin, time, &mut self.input) || self.holds_escape(key, time) {
@@ -375,8 +418,8 @@ impl App {
         }
         // Pasted text could hold an Enter. Only a dropped video means something here.
         if self.swallow_paste(key) {
-            if let Some(file) = paste::video(key).filter(|_| self.skin.deck.takes_videos()) {
-                self.play(file, time);
+            if let Some(paste) = paste::video(key).filter(|_| self.skin.deck.takes_videos()) {
+                self.play(paste.files, time);
             }
             return true;
         }
@@ -395,12 +438,19 @@ impl App {
     }
 
     fn open_deck(&mut self, page: Page, time: i64) {
-        self.skin.deck.videos = player::videos_in(&self.skin.folder);
+        // What you saw last comes first.
+        let folder = player::videos_in(&self.skin.folder);
+        self.skin.deck.videos = self.seen.iter().cloned().chain(folder.into_iter().filter(|file| !self.seen.contains(file))).collect();
+        self.skin.deck.talks = self.voice.is_live();
         self.skin.deck.show(page, time);
     }
 
-    fn play(&mut self, file: PathBuf, time: i64) {
+    fn play(&mut self, files: Vec<PathBuf>, time: i64) {
         self.skin.deck.shut();
+        let Some(file) = files.into_iter().next() else { return };
+        self.seen.retain(|seen| *seen != file);
+        self.seen.insert(0, file.clone());
+        self.seen.truncate(MOST_SEEN);
         match () {
             _ if !self.skin.painter.pictures => self.voice.note("Video needs a terminal with pictures, such as kitty or Ghostty", time),
             _ if !player::is_ready() => self.voice.note("Video needs ffmpeg: brew install ffmpeg", time),
@@ -412,7 +462,17 @@ impl App {
         match act {
             Act::Side if self.skin.painter.is_split => self.input.extend_from_slice(SWITCH_SIDE),
             Act::Side => self.order("/side", time),
+            // While Codex works, Esc would stop it.
+            Act::Rewind if self.at_work => self.voice.note("you can go back when Codex is done", time),
+            Act::Rewind => {
+                self.skin.cockpit.forget();
+                self.input.extend_from_slice(GO_BACK);
+            }
             Act::Command(command) => self.order(command, time),
+            Act::Talk if self.voice.is_live() => {
+                self.voice.leave(&mut self.skin);
+                self.voice.note("Live talk is off", time);
+            }
             Act::Talk if self.skin.has_voice => self.talk(time),
             Act::Talk => self.voice.note("Live talk needs macOS 26, and Voice switched on", time),
             Act::Try(name, value) => self.wear(name, value),
@@ -422,14 +482,17 @@ impl App {
                 *kept = value.into();
                 let _ = config::set(name, &format!("\"{value}\""));
             }
-            Act::Flip(name) => self.flip(name),
-            Act::Play(file) => self.play(file, time),
+            Act::Flip(name) => self.flip(name, time),
+            Act::Play(file) => self.play(vec![file], time),
             Act::Page(_) => {}
         }
     }
 
     /// Types a command. Its Enter follows when Codex has it in the box.
     fn order(&mut self, command: &'static str, time: i64) {
+        if ELSEWHERE.contains(&command) {
+            self.skin.cockpit.forget();
+        }
         keys::paste(command, &mut self.input);
         self.command = Some((command, time + COMMAND_MS));
     }
@@ -444,18 +507,22 @@ impl App {
     }
 
     /// A switch works at once and stays like that.
-    fn flip(&mut self, name: &str) {
+    fn flip(&mut self, name: &str, time: i64) {
         let on = self.config.flip(name);
         let painter = &mut self.skin.painter;
         match name {
             "motion" => painter.motion.still = !on,
             "hud" => painter.hud = on,
-            "zen" => painter.zen = on,
+            "zen" => {
+                painter.zen = on;
+                self.resize();
+            }
+            "cockpit" => self.resize(),
             "sound" => self.sound.turn(on),
             "speak" => {
                 self.speaker.on = on;
                 self.greeted = true;
-                self.speaker.say(&persona::ready(&self.skin.you));
+                self.speaker.say(&persona::ready(&self.skin.you, time));
             }
             "wait_for_me" => self.wait_for_me = on,
             "ask_twice" => self.ask_twice = on,
@@ -476,7 +543,7 @@ impl App {
             self.voice.note("Codex's own voice is on. /voice stop ends it", time);
         } else if self.voice.begin(&mut self.skin, time) {
             (self.speaker.live, self.greeted) = (true, true);
-            self.speaker.say(&persona::ready(&self.skin.you));
+            self.speaker.say(&persona::ready(&self.skin.you, time));
         }
         self.repaint(time);
     }
@@ -598,8 +665,7 @@ impl App {
             let is_held = key.ends_with(b":2u");
             if std::mem::replace(&mut self.clears, true) && !first && !is_held {
                 (self.clears, self.cleared_at) = (false, time);
-                // Codex keeps a draft that Ctrl+C clears. In an empty box the same key would close it, so there is always a space.
-                self.input.extend_from_slice(b"\x1b[F\x1b[200~ \x1b[201~\x03");
+                self.input.extend_from_slice(CLEAR_BOX);
                 self.voice.note(CLEARED, time);
                 return true;
             }
@@ -649,6 +715,7 @@ impl App {
         self.print(&out);
         self.look(time);
         self.animate(time);
+        self.fit();
     }
 
     /// Short animations run on their own small timer. When none is running, nothing is sent and nothing wakes up.
@@ -709,6 +776,19 @@ impl App {
         self.skin.repaint(time, &mut out);
         self.print(&out);
         self.animate(time);
+        self.fit();
+    }
+
+    /// Without our look, or outside its own screen, Codex has the whole window: in an editor it has opened, for example.
+    fn panel(&self, size: libc::winsize) -> usize {
+        let is_there = self.skin.enabled && !self.skin.screen.away && (self.skin.screen.alternate || self.skin.frames == 0);
+        if is_there { panel(&self.config, size) } else { 0 }
+    }
+
+    fn fit(&mut self) {
+        if self.panel(pty::size()) != self.skin.panel {
+            self.resize();
+        }
     }
 
     /// Codex's own terminal hides its Ctrl+Z from the shell, so stop here at the point where Codex hands the screen back.
@@ -745,8 +825,9 @@ impl App {
     fn resize(&mut self) {
         let size = pty::size();
         self.skin.resize(size.ws_col as usize, size.ws_row as usize);
+        self.skin.panel = self.panel(size);
         self.skin.pictures.cell = cell_size(size);
-        self.child.resize(size);
+        self.child.resize(narrow(size, self.skin.panel));
     }
 
     /// Returns an exit code when it is time to leave.
@@ -780,6 +861,17 @@ impl App {
         self.print(&out);
         code
     }
+}
+
+/// Columns of the cockpit in this window.
+fn panel(config: &Config, size: libc::winsize) -> usize {
+    if config.is_on("cockpit") && !config.is_on("zen") { cockpit::width(size.ws_col as usize, size.ws_row as usize) } else { 0 }
+}
+
+/// The window as Codex sees it.
+fn narrow(size: libc::winsize, panel: usize) -> libc::winsize {
+    let cols = size.ws_col - panel as u16;
+    libc::winsize { ws_col: cols, ws_xpixel: (size.ws_xpixel as u32 * cols as u32 / size.ws_col.max(1) as u32) as u16, ..size }
 }
 
 /// Pixels of one cell, or zero when the terminal does not tell.

@@ -14,11 +14,13 @@ pub const IDS: [u32; ACTORS] = [0x6d6f_6f01, 0x6d6f_6f02, 0x6d6f_6f03, 0x6d6f_6f
 pub const ACTORS: usize = 4;
 /// Letters of all kept pictures together.
 const MOST_KEPT: usize = 24 << 20;
-/// Pixels from top to bottom of the large reactor. More would only cost time.
-const TALLEST_CORE: f64 = 410.0;
+/// Pixels the large reactor has in one row at most. More would only cost time.
+const FINEST_CORE: f64 = 17.0;
 const PAINTERS: usize = 2;
 /// No terminal cell needs a finer picture than this, in pixels.
 const LARGEST_CELL: f64 = 64.0;
+/// The wave changes all the time, so it is lighter.
+const WAVE_CELL: f64 = 24.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Look {
@@ -57,12 +59,15 @@ pub struct Stage {
     pub shown: [Option<Wish>; ACTORS],
     /// They still have the colors from before.
     is_old: [bool; ACTORS],
+    /// Nobody knows whether the terminal still has them.
+    is_doubted: [bool; ACTORS],
     /// By what it shows and how many cells it has.
     kept: HashMap<(Look, usize, usize), String>,
     kept_size: usize,
     /// What the kept pictures were drawn for: the size of a cell and the colors.
     made_for: Option<((f64, f64), [Color; 3])>,
-    core: Option<Core>,
+    /// One for the middle of a new chat and one for the cockpit, the one in use first.
+    cores: Vec<Core>,
 }
 
 /// The large reactor is drawn ahead of time by threads of its own, so no key ever waits for it.
@@ -121,22 +126,53 @@ impl Stage {
     pub fn is_core_ready(&mut self, theme: &Theme, cell: (f64, f64), (cols, rows): (usize, usize)) -> bool {
         self.renew(theme, cell);
         let (wide, tall) = cell_of(cell);
-        let fine = (TALLEST_CORE / (rows as f64 * tall)).min(1.0);
+        let fine = (FINEST_CORE / tall).min(1.0);
         let size = ((cols as f64 * wide * fine).round() as usize, (rows as f64 * tall * fine).round() as usize);
-        if self.core.as_ref().is_none_or(|core| core.size != size) {
-            self.core = Some(Core::start(self.name, theme, size));
+        match self.cores.iter().position(|core| core.size == size) {
+            Some(at) => self.cores.swap(0, at),
+            None => {
+                self.cores.truncate(1);
+                self.cores.insert(0, Core::start(self.name, theme, size));
+            }
         }
-        let Some(core) = &mut self.core else { return false };
+        let core = &mut self.cores[0];
         while let Ok((i, picture)) = core.more.try_recv() {
             core.ready[i] = Some(picture);
         }
         core.ready[..CORE_BOOT + 1].iter().all(Option::is_some)
     }
 
+    /// Draws the one for another place ahead of time, once the one in use is done.
+    pub fn prepare_core(&mut self, theme: &Theme, cell: (f64, f64), other: (usize, usize)) {
+        if self.cores.len() == 1 && self.cores[0].ready.iter().all(Option::is_some) {
+            self.is_core_ready(theme, cell, other);
+            // Both can have the same size.
+            if self.cores.len() > 1 {
+                self.cores.swap(0, 1);
+            }
+        }
+    }
+
+    /// Whether this can be shown at once.
+    fn has(&self, wish: &Wish) -> bool {
+        let Look::Core(i) = wish.look else { return true };
+        self.cores.first().is_some_and(|core| core.ready.get(i as usize).is_some_and(Option::is_some))
+    }
+
+    /// The terminal may have been built again from its text alone, as Orca does with a tab you come back to. Then every picture is gone.
+    /// Without haste they are only sent again when you do not type.
+    pub fn doubt(&mut self, at_once: bool) {
+        if at_once {
+            self.is_old = [true; ACTORS];
+        }
+        self.is_doubted = [true; ACTORS];
+    }
+
     /// Another companion comes.
     pub fn cast(&mut self, name: &'static str) {
         if self.name != name {
-            (self.name, self.core, self.kept_size) = (name, None, 0);
+            (self.name, self.kept_size) = (name, 0);
+            self.cores.clear();
             self.kept.clear();
             self.is_old = [true; ACTORS];
         }
@@ -149,7 +185,7 @@ impl Stage {
 
     /// It is only needed on an empty screen.
     pub fn drop_core(&mut self) {
-        self.core = None;
+        self.cores.clear();
     }
 
     /// Other colors or another size of the cells need other pictures.
@@ -161,7 +197,7 @@ impl Stage {
             self.kept_size = 0;
             // A new size of the cells is noticed where the large one starts.
             if self.made_for.map(|(_, colors)| colors) != made_for.map(|(_, colors)| colors) {
-                self.core = None;
+                self.cores.clear();
             }
             if self.made_for != made_for {
                 self.is_old = [true; ACTORS];
@@ -177,7 +213,7 @@ impl Stage {
             let Some(old) = self.shown[actor] else { continue };
             if !wishes.iter().any(|wish| wish.actor() == actor && wish.area == old.area) {
                 // One that only moves is replaced in one go, so there is no moment without it.
-                if !wishes.iter().any(|wish| wish.actor() == actor) {
+                if !wishes.iter().any(|wish| wish.actor() == actor && self.has(wish)) {
                     delete(actor, out);
                     self.shown[actor] = None;
                 }
@@ -194,7 +230,7 @@ impl Stage {
         for (wish, touched) in wishes.iter().zip(touched) {
             let actor = wish.actor();
             let is_due = *touched || self.is_old[actor];
-            if self.shown[actor] == Some(*wish) && !is_due {
+            if self.shown[actor] == Some(*wish) && !is_due && !self.is_doubted[actor] {
                 continue;
             }
             // A letter goes first. As long as you type, only the tiny face moves.
@@ -207,7 +243,7 @@ impl Stage {
             let name = self.name;
             let data = if let Look::Core(i) = wish.look {
                 // One that is not drawn yet is left out. The one before it stays.
-                let Some(picture) = self.core.as_ref().and_then(|core| core.ready.get(i as usize)?.as_ref()) else { continue };
+                let Some(picture) = self.cores.first().and_then(|core| core.ready.get(i as usize)?.as_ref()) else { continue };
                 picture
             } else {
                 self.kept.entry((wish.look, cols, rows)).or_insert_with(|| {
@@ -215,7 +251,8 @@ impl Stage {
                     let large = f64::max(tall, wide * 2.0);
                     let small = matches!(wish.look, Look::Companion(_) | Look::Face(_) | Look::Badge(_));
                     // Twice as fine as the screen when its cells are small, so the little ones are sharp on every display.
-                    let fine = if large < 28.0 && small { 2.0 } else { (LARGEST_CELL / large).min(1.0) };
+                    let largest = if let Look::Pulse(..) = wish.look { WAVE_CELL } else { LARGEST_CELL };
+                    let fine = if large < 28.0 && small { 2.0 } else { (largest / large).min(1.0) };
                     let size = ((cols as f64 * wide * fine).round() as usize, (rows as f64 * tall * fine).round() as usize);
                     let picture = base64(&match wish.look {
                         Look::Companion(pose) => sprite::companion(name, theme, pose, size).png(pose.wake as f32 / 16.0),
@@ -232,7 +269,7 @@ impl Stage {
             show(IDS[actor], data, cols, rows, out);
             out.extend_from_slice(b"\x1b8");
             self.shown[actor] = Some(*wish);
-            self.is_old[actor] = false;
+            (self.is_old[actor], self.is_doubted[actor]) = (false, false);
         }
         waits
     }
