@@ -86,6 +86,11 @@ pub fn is_report(input: &[u8]) -> bool {
         })
 }
 
+/// Only reports and key releases, so nobody has pressed anything.
+pub fn is_passive(input: &[u8]) -> bool {
+    !input.is_empty() && parts(input).iter().all(|part| is_report(part) || is_release(part))
+}
+
 /// Reports, key releases and left or right: none of them change the text.
 pub fn is_quiet(input: &[u8]) -> bool {
     !input.is_empty()
@@ -110,6 +115,16 @@ pub fn is_escape(input: &[u8]) -> bool {
     let pressed = |part: &&[u8]| matches!(*part, b"\x1b" | b"\x1b[27u" | b"\x1b[27;1u" | b"\x1b[27;1:1u" | b"\x1b[27;1:2u");
     let parts = parts(input);
     parts.iter().any(pressed) && parts.iter().all(|part| pressed(part) || *part == b"\x1b[27;1:3u")
+}
+
+/// Enter on its own, without modifiers.
+pub fn is_enter(input: &[u8]) -> bool {
+    matches!(input, b"\r" | b"\x1b[13u" | b"\x1b[13;1u" | b"\x1b[13;1:1u")
+}
+
+/// Ctrl+C on its own.
+pub fn is_interrupt(input: &[u8]) -> bool {
+    matches!(input, b"\x03" | b"\x1b[99;5u" | b"\x1b[99;5:1u")
 }
 
 /// Ctrl+Z, anywhere in what was typed.
@@ -174,6 +189,7 @@ mod tests {
             assert!(!is_escape(other), "{other:?}");
         }
         // Letting Ctrl+Z go is not another key.
+        assert!(is_passive(b"\x1b[27;1:3u") && is_passive(b"\x1b[<35;5;28M\x1b[I") && !is_passive(b"\x1b[D") && !is_passive(b"\x1b[27u\x1b[27;1:3u"));
         assert!(is_quiet(b"\x1b[122;5:3u") && is_quiet(b"\x1b[57442;5:3u"));
         assert!(has_suspend(b"a\x1a") && has_suspend(b"\x1b[122;5u") && !has_suspend(b"\x1b[122;5:3u") && !has_suspend(b"z"));
     }

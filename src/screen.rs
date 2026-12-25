@@ -112,6 +112,8 @@ pub struct Screen {
     pub away: bool,
     /// The title of the window has a spinner as long as Codex works on something.
     pub running: bool,
+    /// It has had one before, so the title can be trusted. This part of it can be switched off in Codex.
+    pub tells_running: bool,
     /// The title says that Codex waits for your decision.
     pub needs_you: bool,
     /// Codex turned its cursor on or off, so what we did to it no longer counts.
@@ -157,6 +159,7 @@ impl Screen {
             cursor_saved: false,
             away: false,
             running: false,
+            tells_running: false,
             needs_you: false,
             cursor_changed: false,
             asked: 0,
@@ -767,6 +770,7 @@ impl Screen {
             self.away = state.starts_with("state=clear");
         } else if let Some(title) = text.strip_prefix("0;").or_else(|| text.strip_prefix("2;")) {
             self.running = title.starts_with(|ch| matches!(ch, '\u{2800}'..='\u{28ff}'));
+            self.tells_running |= self.running;
             self.needs_you = title.starts_with(['[']) && title[1..].contains("] Action Required");
         }
     }

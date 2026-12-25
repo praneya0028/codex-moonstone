@@ -7,6 +7,8 @@ use std::process::{Child, Command, Stdio};
 
 const WORDS_A_MINUTE: &str = "185";
 const LONGEST: usize = 170;
+/// Letters of an answer that are read out in a conversation, which is less than a minute.
+const LONGEST_ANSWER: usize = 600;
 
 /// The first name in this computer's account.
 pub fn first_name() -> String {
@@ -39,6 +41,24 @@ pub fn hello(you: &str, name: &str) -> String {
     format!("{}. {} is online.", greeting(you), if name.is_empty() { "Moonstone" } else { name })
 }
 
+/// It is your turn.
+pub fn ready(you: &str) -> String {
+    if you.is_empty() { "Yes?".into() } else { format!("Yes, {you}?") }
+}
+
+/// An answer as it is read out: whole sentences, and not more than you want to listen to.
+pub fn read_out(answer: &str) -> String {
+    if answer.is_empty() {
+        return "Done.".into();
+    }
+    let short: String = answer.chars().take(LONGEST_ANSWER).collect();
+    if short.len() == answer.len() {
+        return short;
+    }
+    let end = [". ", "! ", "? "].iter().filter_map(|end| short.rfind(end)).max().map_or(short.rfind(' ').unwrap_or(short.len()), |end| end + 1);
+    format!("{} The rest is on your screen.", &short[..end])
+}
+
 /// Asks you what Codex asks, in Codex's own words when they are one question.
 pub fn question(you: &str, asked: &str) -> String {
     let asked = if asked.is_empty() { "I need your decision." } else { asked };
@@ -63,13 +83,15 @@ pub fn first_sentence(text: &str) -> String {
 #[derive(Default)]
 pub struct Speaker {
     on: bool,
+    /// A conversation is going on, so it speaks whatever the setting says.
+    pub live: bool,
     voice: String,
     child: Option<Child>,
 }
 
 impl Speaker {
     pub fn new(on: bool, voice: String) -> Self {
-        Speaker { on, voice, child: None }
+        Speaker { on, voice, ..Speaker::default() }
     }
 
     /// Whether it is speaking right now.
@@ -82,13 +104,13 @@ impl Speaker {
     }
 
     pub fn is_on(&self) -> bool {
-        self.on
+        self.on || self.live
     }
 
     /// Says one thing. What it was saying before stops.
     pub fn say(&mut self, text: &str) {
         self.hush();
-        if !self.on || text.is_empty() {
+        if !self.is_on() || text.is_empty() {
             return;
         }
         let program = std::env::var("MOONSTONE_SPEAKER").unwrap_or_else(|_| "/usr/bin/say".into());
@@ -128,5 +150,14 @@ mod tests {
         assert_eq!(first_sentence("1. Open the file. 2. Close it."), "1. Open the file.");
         assert_eq!(first_sentence(""), "");
         assert!(greeting("Ada").ends_with(", Ada") && !greeting("").contains(','));
+    }
+
+    #[test]
+    fn reads_whole_sentences() {
+        assert_eq!(read_out("All done. It works."), "All done. It works.");
+        assert_eq!(read_out(""), "Done.");
+        let long = read_out(&"This is a sentence. ".repeat(60));
+        assert!(long.ends_with("sentence. The rest is on your screen.") && long.len() < LONGEST_ANSWER + 40);
+        assert!(read_out(&"नमस्ते ".repeat(300)).ends_with("The rest is on your screen."));
     }
 }

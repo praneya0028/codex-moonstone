@@ -13,7 +13,7 @@ const COMET_HEAD: f64 = 9.0;
 const SETTLE_MS: i64 = 480;
 const REVEAL_MS: f64 = 240.0;
 const WAKE_MS: i64 = 900;
-const FADE_MS: i64 = 170;
+const FADE_MS: i64 = 260;
 const NAME_MS: i64 = 3000;
 /// The phases of the moon, from new to full and back.
 const SPINNER: [char; 8] = ['○', '◔', '◑', '◕', '●', '◕', '◑', '◔'];
@@ -25,7 +25,11 @@ const TYPED_MS: i64 = 420;
 const TYPED_WIDTH: f64 = 7.0;
 /// It smiles for a moment when the work is done.
 const HAPPY_MS: i64 = 1500;
+const JUST_MS: i64 = 1000;
 const SWING_STEP_MS: i64 = 66;
+/// How far its mouth is open, step by step, and how much text has to arrive for it to speak.
+const MOUTH: [u8; 8] = [1, 3, 2, 0, 2, 3, 1, 2];
+const SPEAKS: f64 = 0.04;
 /// So many new letters at once make the wave as high as it gets, and in this time it falls to half.
 const ENERGY_FULL: f64 = 160.0;
 const ENERGY_HALF_MS: f64 = 260.0;
@@ -36,9 +40,6 @@ const CORE_TYPED_MS: i64 = 1000;
 const KEY_FIRST_MS: i64 = 350;
 const CORE_SLOWS_MS: f64 = 900.0;
 const CORE_STEP_MS: f64 = 66.0;
-/// The swimmer: columns a second, and how long one push takes.
-const SWIM_SPEED: f64 = 13.0;
-const PUSH_MS: f64 = 1150.0;
 /// A message you send rolls out from left to right.
 const SENT_MS: f64 = 260.0;
 
@@ -87,7 +88,8 @@ pub struct Motion {
     settled_at: i64,
     panel: (String, i64),
     verb: usize,
-    names: HashMap<String, usize>,
+    /// The verb of each finished line, and when it was finished here.
+    names: HashMap<String, (usize, Option<i64>)>,
     flow: Option<Flow>,
     /// The column of the cursor, and when it last moved.
     cursor: Option<usize>,
@@ -167,14 +169,16 @@ impl Motion {
     }
 
     /// The finished line keeps the verb it was working under. Older chats get one from the line itself, so it never changes.
-    pub fn done(&mut self, line: String) -> &'static str {
+    /// Also tells how much it still glows.
+    pub fn done(&mut self, line: String) -> (&'static str, f64) {
         let ours = self.is_busy() || (self.settled_at > 0 && self.now - self.settled_at < NAME_MS);
-        let verb = self.verb;
-        let pick = self.names.entry(line).or_insert_with_key(|line| {
+        let (verb, now) = (self.verb, self.now);
+        let &mut (pick, born) = self.names.entry(line).or_insert_with_key(|line| {
             let sum = line.chars().fold(0u32, |sum, ch| sum.wrapping_mul(31).wrapping_add(ch as u32));
-            if ours { verb } else { sum as usize % VERBS.len() }
+            if ours { (verb, Some(now)) } else { (sum as usize % VERBS.len(), None) }
         });
-        VERBS[*pick].1
+        let glow = born.filter(|_| !self.still).map_or(0.0, |born| (1.0 - (now - born) as f64 / HAPPY_MS as f64).max(0.0));
+        (VERBS[pick].1, glow)
     }
 
     /// A light travels along the line above the input while Codex works. The whole line glows once when it is done.
@@ -327,6 +331,15 @@ impl Motion {
         if self.still { 1.0 } else { self.core_since.map_or(0.0, |since| ((self.now - since) as f64 / (CORE_START_MS as f64 * 1.3)).min(1.0)) }
     }
 
+    /// The work ended only a moment ago.
+    pub fn just_ended(&self, now: i64) -> bool {
+        self.settled_at > 0 && now - self.settled_at < JUST_MS
+    }
+
+    pub fn is_in_core(&self) -> bool {
+        self.core_since.is_some() && self.moved_at.is_none()
+    }
+
     /// The companion moves from the reactor to the title, or back. A new chat starts it again.
     pub fn move_companion(&mut self, in_core: bool, chat_is_empty: bool) {
         if in_core {
@@ -376,32 +389,15 @@ impl Motion {
         let turn = |since: i64| ((self.now - since) / SWING_STEP_MS % 32 * 2) as u8;
         let hop = if happy && done < 720 { ((done as f64 / 360.0 * std::f64::consts::PI).sin().abs() * 5.0) as i8 } else { 0 };
         let swing = self.going().map_or(if happy { turn(self.settled_at) } else { 0 }, turn);
-        let mouth = if self.talking { [1, 3, 2, 0, 2, 3, 1, 2][(self.now / 99 % 8) as usize] } else { 0 };
+        let mouth = if self.talking { MOUTH[(self.now / 99 % 8) as usize] } else { 0 };
         Pose { swing, eyes, look, lift: hop, orbit: self.going().map(turn), wake: (wake * 16.0) as u8, mouth }
     }
 
-    /// Where the swimmer is on a way of this many columns, whether it swims back and how its body swings. It moves in soft pushes.
-    pub fn swim(&self, way: usize) -> Option<(f64, bool, u8)> {
-        let since = self.going().filter(|_| !self.still && way > 8)?;
-        let time = (self.now - since) as f64;
-        let push = time / PUSH_MS * std::f64::consts::TAU;
-        let gone = SWIM_SPEED * (time + PUSH_MS / std::f64::consts::TAU * 0.8 * (1.0 - push.cos())) / 1000.0;
-        let way = way as f64;
-        let lap = gone % (way * 2.0);
-        let swing = (time / PUSH_MS * 16.0) as i64 % 16 * 4;
-        Some(if lap < way { (lap, false, swing as u8) } else { (way * 2.0 - lap, true, swing as u8) })
-    }
-
-    /// The light below and behind the swimmer.
-    pub fn wake_light(&self, theme: &Theme, x: usize, way: usize, color: Color) -> Cell {
-        let Some((at, back, _)) = self.swim(way) else { return Cell::of('─').fg(color) };
-        let behind = if back { x as f64 - at - 1.5 } else { at + 2.5 - x as f64 };
-        let near = if behind < 0.0 { 1.0 + behind / 2.5 } else { 1.0 - behind / COMET_TAIL };
-        if near <= 0.0 {
-            return Cell::of('─').fg(color);
-        }
-        let light = theme.glow(x as f64 / 60.0 + self.now as f64 / 2400.0);
-        Cell::of(if near > 0.8 { '━' } else { '─' }).fg(color.mix(light, near.powf(1.4)))
+    /// The same moment for the small face. Its mouth moves with the words that arrive.
+    pub fn face(&self, asking: bool, thinking: bool) -> Pose {
+        let pose = self.pose(asking);
+        let mouth = if self.energy > SPEAKS && !self.still && !thinking { MOUTH[(self.now / 99 % 8) as usize] } else { pose.mouth };
+        Pose { swing: 0, lift: 0, wake: 16, orbit: pose.orbit.filter(|_| thinking), mouth, ..pose }
     }
 
     /// Remembers where the cursor is, so the line above can glow there.

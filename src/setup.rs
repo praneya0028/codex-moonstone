@@ -140,16 +140,23 @@ fn without(config: &str) -> Result<String, String> {
 }
 
 /// Where each setting goes, its name and its value.
-fn entries(program: &Path) -> [(&'static str, &'static str, String); 5] {
+fn entries(program: &Path) -> [(&'static str, &'static str, String); 6] {
     // A JSON string is a TOML string too.
     let program = serde_json::Value::from(program.display().to_string()).to_string();
     [
         ("tui", "status_line_provider", r#"{ server = "moonstone", tool = "statusline" }"#.into()),
+        // Codex folds a finished turn into one line, and the whole chat jumps. Like this its steps stay where they are.
+        ("tui", "collapse_turn_details", "false".into()),
         ("tui.effects", "starfield", "false".into()),
         ("tui.effects", "welcome", "false".into()),
         ("mcp_servers.moonstone", "command", program),
         ("mcp_servers.moonstone", "args", r#"["statusline"]"#.into()),
     ]
+}
+
+/// Only nicer to look at, not needed.
+fn is_extra(path: &str, key: &str) -> bool {
+    path == "tui.effects" || key == "collapse_turn_details"
 }
 
 /// Adds what is missing. The same table can be written in many ways in TOML, so the first way that reads back right is taken.
@@ -160,7 +167,7 @@ fn with(config: &str, program: &Path) -> Result<String, String> {
     let ours = |path: &str| {
         entries
             .iter()
-            .filter(|entry| entry.0 == path)
+            .filter(|entry| entry.0 == path && !is_extra(entry.0, entry.1))
             .all(|(path, key, value)| get(&before, &format!("{path}.{key}")).is_some_and(|now| format!("x = {value}").parse::<Table>().is_ok_and(|table| table["x"] == *now)))
     };
     if get(&before, "tui.status_line_provider").is_some() && !ours("tui") {
@@ -182,10 +189,9 @@ fn with(config: &str, program: &Path) -> Result<String, String> {
         let found = ways(&text, path, key, value).into_iter().find(|new| parse(new).is_ok_and(|table| table == wanted) && without(new).as_deref() == Ok(config));
         match found {
             Some(new) => text = new,
-            // Only nicer to look at, not needed.
-            None if *path == "tui.effects" => {}
+            None if is_extra(path, key) => {}
             None => {
-                let lines: Vec<String> = entries.iter().filter(|(path, ..)| *path != "tui.effects").map(|(path, key, value)| format!("  {path}.{key} = {value}")).collect();
+                let lines: Vec<String> = entries.iter().filter(|(path, key, _)| !is_extra(path, key)).map(|(path, key, value)| format!("  {path}.{key} = {value}")).collect();
                 return Err(format!("your config.toml is written in a way it does not know. You can add this yourself:\n{}", lines.join("\n")));
             }
         }

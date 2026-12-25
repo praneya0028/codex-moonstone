@@ -1,12 +1,17 @@
 //! Hold space to talk. Speech is drawn in gray over the input box and reaches Codex once, as a single paste on release.
 
+mod live;
+
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-use crate::skin::{Skin, Speech};
+use crate::skin::{Anchor, Skin, Speech};
 use crate::{keys, pty};
+
+use live::Live;
+pub use live::Room;
 
 /// A held key repeats this fast. Anything faster comes from a program that types.
 const REPEAT_MS: std::ops::Range<i64> = 5..130;
@@ -16,6 +21,8 @@ pub const FRAME_MS: i64 = 16;
 const PAINT_MS: i64 = 240;
 const FINAL_WAIT_MS: i64 = 3000;
 const RETRY_MS: i64 = 200;
+/// Words that wait for the box are given up after this time.
+const PATIENCE_MS: i64 = 60_000;
 const NOTICE_MS: i64 = 4000;
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
@@ -28,6 +35,10 @@ enum State {
     /// A question from Codex covers the input box. The words wait until it is back.
     Waiting,
     Painting,
+    /// In a conversation: Codex gets the words, and they need an Enter.
+    Sending,
+    /// In a conversation: the microphone is off until it is your turn.
+    Resting,
 }
 
 #[derive(Default)]
@@ -52,7 +63,9 @@ pub struct Voice {
     released_at: i64,
     sent_at: i64,
     due: Option<i64>,
+    waits_since: i64,
     notice: Option<(String, i64)>,
+    live: Live,
 }
 
 impl Voice {
@@ -67,14 +80,19 @@ impl Voice {
     /// When it next wants to be called without anything happening.
     pub fn due(&self, now: i64) -> Option<i64> {
         let notice = self.notice.as_ref().map(|(_, until)| *until);
-        let frame = matches!(self.state, State::Recording | State::Finishing | State::Painting).then_some(now + FRAME_MS);
-        [self.due, notice, frame].into_iter().flatten().min()
+        let frame = matches!(self.state, State::Recording | State::Finishing | State::Painting | State::Sending).then_some(now + FRAME_MS);
+        [self.due, notice, frame, self.live_due(now)].into_iter().flatten().min()
     }
 
     /// Returns true when the key was used for voice and must not reach Codex now.
     pub fn handle(&mut self, key: &[u8], skin: &mut Skin, now: i64, send: &mut Vec<u8>) -> bool {
         if self.helper.is_none() {
             return false;
+        }
+        if self.live.on
+            && let Some(used) = self.live_key(key, skin, now)
+        {
+            return used;
         }
         let spaces = keys::spaces(key);
         let focused = skin.composer.is_some_and(|composer| composer.focused);
@@ -197,6 +215,10 @@ impl Voice {
                     }
                     self.missing = true;
                     self.fail("voice helper stopped", skin, now, send);
+                    if self.live.on {
+                        self.leave(skin);
+                        self.note("The voice helper stopped", now);
+                    }
                     break;
                 }
             }
@@ -234,7 +256,7 @@ impl Voice {
         }
         let quiet = (self.gap * 3.5).clamp(150.0, 400.0) as i64;
         match self.state {
-            State::Recording if now - self.last_space > quiet => self.stop(now),
+            State::Recording if !self.live.on && now - self.last_space > quiet => self.stop(now),
             State::Finishing if now - self.released_at > FINAL_WAIT_MS => {
                 if self.heard.is_empty() {
                     self.notice = Some(("No words arrived, please try again".into(), now + NOTICE_MS));
@@ -242,7 +264,13 @@ impl Voice {
                 self.commit(skin, now, send);
             }
             State::Waiting if self.due.is_some_and(|due| now >= due) => self.commit(skin, now, send),
-            State::Painting if now - self.sent_at > PAINT_MS => self.settle(skin),
+            State::Painting if now - self.sent_at > PAINT_MS => {
+                self.settle(skin);
+                if self.live.sends {
+                    self.state = State::Sending;
+                }
+            }
+            _ if self.live.on => self.converse(skin, now, send),
             _ => {}
         }
         self.show(skin, now);
@@ -260,17 +288,29 @@ impl Voice {
         // On every way out the microphone goes off first.
         self.stop(now);
         let focused = skin.composer.is_some_and(|composer| composer.focused);
+        if self.live.sends && live::is_goodbye(&self.heard) {
+            self.leave(skin);
+            return self.note("Goodbye. /talk starts again", now);
+        }
         if !focused {
+            self.live.sends = false;
             // An Enter meant for the message must never answer a question from Codex.
             self.typed.clear();
         }
         if !self.heard.is_empty() && !focused {
+            if self.state != State::Waiting {
+                self.waits_since = now;
+            } else if now - self.waits_since > PATIENCE_MS {
+                return self.settle(skin);
+            }
             self.state = State::Waiting;
             self.due = Some(now + RETRY_MS);
             return;
         }
         if !self.heard.is_empty() {
-            keys::paste(&skin.spaced(&self.heard), send);
+            let words = if self.live.sends { live::as_message(&self.heard) } else { skin.spaced(&self.heard) };
+            keys::paste(&words, send);
+            self.live.sent = Some(skin.anchor());
         }
         // Keys pressed before the words were final follow them, in order.
         let typed = std::mem::take(&mut self.typed);
@@ -286,7 +326,7 @@ impl Voice {
     }
 
     fn settle(&mut self, skin: &mut Skin) {
-        self.state = State::Idle;
+        self.state = if self.live.on { State::Resting } else { State::Idle };
         self.reset();
         skin.speech = None;
         skin.note = None;
@@ -297,6 +337,7 @@ impl Voice {
             return;
         }
         self.failed = true;
+        self.live = Live::default();
         self.notice = Some((format!("Voice unavailable: {reason}"), now + NOTICE_MS));
         self.commit(skin, now, send);
     }
@@ -324,11 +365,15 @@ impl Voice {
             }
             _ => skin.speech = None,
         }
+        let notice = self.notice.as_ref().map(|(text, _)| text.clone());
         skin.note = match self.state {
+            // Nothing covers the sign that the microphone is open.
+            State::Recording if self.live.on => Some(self.live_label().into()),
+            _ if self.live.on => notice.or_else(|| Some(self.live_label().into())),
             State::Recording if self.level.is_none() => Some("keep holding…".into()),
             State::Recording => Some("● listening".into()),
             State::Finishing => Some("transcribing…".into()),
-            _ => self.notice.as_ref().map(|(text, _)| text.clone()),
+            _ => notice,
         };
     }
 
@@ -507,5 +552,212 @@ mod tests {
             assert!(!desk.key(90, key.as_bytes()));
         }
         assert!(desk.voice.state == State::Idle && desk.sent.is_empty());
+    }
+
+    /// A conversation where it is your turn, with the microphone open.
+    fn live() -> Desk {
+        let mut desk = Desk::new();
+        assert!(desk.voice.begin(&mut desk.skin, desk.now));
+        desk.wait(2000);
+        assert!(desk.voice.state == State::Resting, "not before the room is free");
+        desk.voice.enter(Room::Free, desk.now);
+        desk.wait(1000);
+        assert!(desk.voice.state == State::Recording);
+        desk
+    }
+
+    const SENT: &str = "\x1b[200~hello world \x1b[201~";
+
+    #[test]
+    fn a_conversation_goes_round() {
+        let mut desk = live();
+        for words in ["hello", "hello world"] {
+            desk.hear(1, "live", words);
+            desk.wait(1200);
+            assert!(desk.voice.state == State::Recording, "a short pause ends nothing");
+        }
+        desk.wait(400);
+        desk.hear(1, "done", "hello world");
+        desk.wait(1000);
+        assert_eq!(String::from_utf8_lossy(&desk.sent), SENT, "no Enter before Codex has the words");
+        desk.skin.composer.as_mut().unwrap().start = 19;
+        desk.wait(100);
+        assert_eq!(String::from_utf8_lossy(&desk.sent), format!("{SENT}\r"));
+        // The box is empty again, but the answer has not begun.
+        desk.wait(2000);
+        desk.voice.enter(Room::Busy, desk.now);
+        desk.wait(60_000);
+        desk.voice.answered();
+        desk.voice.enter(Room::Speaking, desk.now);
+        desk.wait(20_000);
+        assert_eq!(desk.told(), "start 1, stop, ", "closed while it works and speaks");
+        desk.voice.enter(Room::Free, desk.now);
+        desk.wait(1000);
+        assert_eq!(desk.told(), "start 2, ");
+    }
+
+    #[test]
+    fn a_conversation_always_closes_the_microphone() {
+        for key in [&b"\x1b"[..], b"\x03", b"\x1b[27u"] {
+            let mut desk = live();
+            desk.hear(1, "live", "delete everything");
+            assert!(desk.key(10, key) && !desk.voice.is_live() && desk.voice.state == State::Idle);
+            desk.wait(10_000);
+            assert!(desk.sent.is_empty());
+            assert_eq!(desk.told(), "start 1, stop, ");
+        }
+        // Typing takes over. What was said stays in the box, in front of it, and is not sent.
+        let mut desk = live();
+        desk.hear(1, "live", "hello world");
+        assert!(desk.key(10, b"x") && !desk.voice.is_live());
+        desk.hear(1, "done", "hello world");
+        desk.wait(10_000);
+        assert_eq!(String::from_utf8_lossy(&desk.sent), format!("{PASTED}x"));
+        assert_eq!(desk.told(), "start 1, stop, ");
+        // Another window, a voice or work that begins by itself.
+        for room in [Room::Taken, Room::Busy, Room::Speaking] {
+            let mut desk = live();
+            desk.hear(1, "live", "hello world");
+            desk.voice.enter(room, desk.now);
+            desk.hear(1, "done", "hello world");
+            desk.wait(10_000);
+            assert_eq!(String::from_utf8_lossy(&desk.sent), PASTED);
+            assert_eq!(desk.told(), "start 1, stop, ");
+        }
+        // Nobody is there.
+        let mut desk = live();
+        desk.wait(46_000);
+        assert!(!desk.voice.is_live() && desk.sent.is_empty());
+        assert_eq!(desk.told(), "start 1, stop, ");
+        // The helper fails.
+        let mut desk = live();
+        desk.hear(1, "error", "no microphone");
+        desk.wait(10_000);
+        assert!(!desk.voice.is_live() && desk.sent.is_empty());
+        assert_eq!(desk.told(), "start 1, stop, ");
+    }
+
+    #[test]
+    fn a_conversation_never_answers_a_question() {
+        // The question opens while the last words are still on their way, or right before the Enter.
+        for early in [true, false] {
+            let mut desk = live();
+            desk.hear(1, "live", "yes");
+            desk.key(10, b"\r");
+            let composer = desk.skin.composer;
+            if early {
+                desk.skin.composer = None;
+            }
+            desk.hear(1, "done", "hello world");
+            desk.skin.composer = None;
+            desk.wait(5000);
+            assert!(!desk.sent.contains(&b'\r'), "{early}");
+            desk.skin.composer = composer;
+            desk.skin.composer.as_mut().unwrap().start = 19;
+            desk.wait(5000);
+            assert!(!desk.sent.contains(&b'\r'), "{early}");
+        }
+        // Codex began to work by itself, so a question can come at any moment.
+        let mut desk = live();
+        desk.hear(1, "live", "yes");
+        desk.key(10, b"\r");
+        desk.hear(1, "done", "hello world");
+        desk.skin.painter.motion.work(Some(true));
+        desk.skin.composer.as_mut().unwrap().start = 19;
+        desk.wait(5000);
+        assert_eq!(String::from_utf8_lossy(&desk.sent), SENT);
+        assert!(!desk.voice.is_live());
+    }
+
+    #[test]
+    fn words_never_become_a_command() {
+        assert_eq!(live::as_message("!rm it"), "rm it ");
+        assert_eq!(live::as_message("/ quit now"), "quit now ");
+        for (text, ends) in [("Goodbye.", true), ("Good bye, Rock!", true), ("Stop listening", true), ("Say goodbye to the old code", false), ("", false)] {
+            assert_eq!(live::is_goodbye(text), ends, "{text}");
+        }
+        let mut desk = live();
+        desk.hear(1, "live", "Goodbye.");
+        desk.key(10, b"\r");
+        desk.hear(1, "done", "Goodbye.");
+        assert!(desk.sent.is_empty() && !desk.voice.is_live());
+    }
+
+    #[test]
+    fn space_interrupts_the_voice() {
+        let mut desk = live();
+        desk.voice.enter(Room::Speaking, desk.now);
+        desk.hear(1, "done", "");
+        assert!(desk.key(100, b" ") && desk.voice.is_live(), "it is quiet now and listens");
+        desk.voice.enter(Room::Speaking, desk.now);
+        assert!(desk.key(100, b"\x1b") && !desk.voice.is_live());
+    }
+
+    #[test]
+    fn typing_ends_a_conversation_at_any_moment() {
+        // While Codex works or something of yours is in the box. The key still does what it always does.
+        for room in [Room::Busy, Room::Taken, Room::Free] {
+            for key in [&b"\x1b"[..], b"\x03", b"x", b" "] {
+                let mut desk = live();
+                desk.voice.enter(Room::Busy, desk.now);
+                desk.hear(1, "done", "");
+                desk.voice.enter(room, desk.now);
+                assert!(!desk.key(10, b"\x1b[27;1:3u") && !desk.key(10, b"\r") && desk.voice.is_live(), "{room:?}");
+                assert!(!desk.key(10, key) && !desk.voice.is_live(), "{room:?} {key:?}");
+                desk.voice.enter(Room::Free, desk.now);
+                desk.wait(60_000);
+                assert_eq!(desk.told(), "start 1, stop, ");
+            }
+        }
+        // A paste right after the pause is not sent along.
+        let mut desk = live();
+        desk.hear(1, "live", "hello world");
+        desk.wait(1500);
+        assert!(desk.voice.state == State::Finishing);
+        desk.voice.take_over(&mut desk.skin, desk.now);
+        desk.hear(1, "done", "hello world");
+        desk.skin.composer.as_mut().unwrap().start = 19;
+        desk.wait(5000);
+        assert_eq!(String::from_utf8_lossy(&desk.sent), PASTED);
+    }
+
+    #[test]
+    fn a_question_gets_all_keys() {
+        // It is read out, or it opened while the words were on their way.
+        for waiting in [true, false] {
+            let mut desk = live();
+            if waiting {
+                desk.hear(1, "live", "hello world");
+            }
+            desk.key(10, b"\r");
+            desk.skin.composer = None;
+            desk.hear(1, "done", "");
+            desk.voice.enter(Room::Speaking, desk.now);
+            for key in [&b"\x1b"[..], b"\r", b"y", b" ", b"\x03"] {
+                assert!(!desk.key(200, key), "{waiting} {key:?}");
+            }
+            // It stays open for hours. Nothing keeps asking.
+            desk.wait(70_000);
+            assert!(desk.voice.due(desk.now).is_none() && !desk.sent.contains(&b'\r'));
+        }
+    }
+
+    #[test]
+    fn the_open_microphone_is_never_hidden() {
+        let mut desk = live();
+        desk.voice.note("cleared", desk.now);
+        desk.wait(100);
+        assert!(desk.skin.note.as_ref().is_some_and(|note| note.starts_with('●')));
+        // The helper ends while nobody speaks.
+        let mut desk = live();
+        desk.voice.enter(Room::Busy, desk.now);
+        desk.hear(1, "done", "");
+        let _ = desk.voice.child.as_mut().unwrap().kill();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        desk.voice.listen(&mut desk.skin, desk.now, &mut desk.sent);
+        assert!(!desk.voice.is_live() && desk.voice.child.is_none());
+        desk.voice.enter(Room::Free, desk.now);
+        desk.wait(5000);
+        assert!(desk.voice.due(desk.now).is_none());
     }
 }

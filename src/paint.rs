@@ -16,8 +16,8 @@ use crate::stage::{Look, Wish};
 pub const INPUT_COLUMN: usize = 2;
 const MIN_PANE: usize = 20;
 const MAX_FOOTER_ROWS: usize = 5;
-/// Columns of the picture that holds the swimmer.
-const SWIMMER: usize = 4;
+/// Columns of the small face.
+const FACE: usize = 2;
 /// The live wave: its columns, in a wide window too, the free ones on its right, and how wide the box must be for it.
 const PULSE: usize = 36;
 const PULSE_WIDE: usize = 52;
@@ -28,6 +28,10 @@ const CORE_KEEPS: usize = 16;
 const CORE_ROWS: usize = 24;
 const CORE_LEAST: usize = 12;
 const FACT_LINE: usize = 6;
+/// Most rows of the list above the box, and how much of the accent its chosen row gets.
+pub const MENU_ROWS: usize = 14;
+const MENU_TITLE: usize = 8;
+const CHOSEN: f64 = 0.16;
 /// Drawn as plain text everywhere. The usual ⏺ turns into a wide emoji in some terminals.
 const BULLET: char = '●';
 const MOON: char = '☾';
@@ -96,6 +100,8 @@ pub struct Painter {
     /// Columns and rows of the large reactor, when there is a place for it, and whether its pictures are drawn.
     pub core_size: Option<(usize, usize)>,
     pub core_ready: bool,
+    /// The companion belongs to the reactor, also while a menu covers that.
+    in_core: bool,
     pub facts: Vec<(&'static str, Vec<Cell>)>,
     /// The wave had to become low during this turn, and stays low until the end of it.
     pulse_low: bool,
@@ -118,6 +124,8 @@ pub struct Painter {
     pub is_asking: bool,
     /// Codex is about to answer its own question.
     pub counting: bool,
+    /// The row where the last answer starts.
+    pub answer: Option<usize>,
 }
 
 /// Everything one frame needs.
@@ -341,6 +349,7 @@ impl Painter {
         self.wishes.clear();
         self.needs_you = false;
         self.core_size = None;
+        self.in_core = false;
         self.question.clear();
         let mut working = false;
         for pane in frame.panes() {
@@ -351,7 +360,7 @@ impl Painter {
         self.motion.work(self.composer.is_some().then_some(working));
         // A menu you opened yourself is not a question to you.
         self.needs_you &= self.motion.is_busy();
-        self.motion.move_companion(self.core_size.is_some(), self.messages.is_empty());
+        self.motion.move_companion(self.in_core, self.messages.is_empty());
         self.pulse_low &= self.motion.is_busy() || self.motion.talking;
         for wish in &mut self.wishes {
             if let Look::Companion(pose) = &mut wish.look {
@@ -376,14 +385,20 @@ impl Painter {
             self.messages.push((pane.left, block.width, block.start, block.end));
             sent(frame, out, pane, block, if i + 1 == messages.len() { self.motion.sent() } else { 1.0 });
         }
-        let core = composer.filter(|_| self.messages.is_empty() && self.core_size.is_none()).and_then(|block| self.core_place(frame, pane, &block));
+        let menu = composer.and_then(|block| menu(frame, pane, block.start));
+        let end = menu.unwrap_or(end);
+        let core = composer.filter(|_| self.messages.is_empty() && self.core_size.is_none()).and_then(|_| self.core_place(frame, pane, end));
         self.core_size = self.core_size.or(core.map(|(_, _, cols, rows)| (cols, rows)));
+        self.in_core |= core.is_some() || (menu.is_some() && self.motion.is_in_core());
         let working = self.chat(frame, out, pane, end, composer.is_some());
-        if let (Some(place), Some(block)) = (core, composer) {
-            self.core(frame, out, pane, place, block.start);
+        if let Some(place) = core {
+            self.core(frame, out, pane, place, end);
         }
         if let Some(block) = composer {
-            self.input(frame, out, pane, &block);
+            self.input(frame, out, pane, &block, menu.is_some());
+            for y in end..block.start {
+                sheet(frame, out, pane, y, block.width);
+            }
         }
         if let Some((start, end)) = view {
             self.question(frame, out, pane, start, end);
@@ -445,6 +460,7 @@ impl Painter {
         if live && !frame.speaking {
             self.motion.arrive((0..last).map(|y| frame.row(pane, y).0.to_vec()).collect(), frame.calm);
         }
+        self.answer = None;
         let mut y = 0;
         while y < end {
             let first = frame.cell(pane, 0, y);
@@ -500,6 +516,7 @@ impl Painter {
         if live && !frame.speaking {
             self.fade_in(frame, out, pane, last);
         }
+        self.face(frame, out, pane, working.map(|(y, _)| y));
         working.is_some()
     }
 
@@ -517,7 +534,8 @@ impl Painter {
                     continue;
                 }
                 let behind = if cell.bg.is_rgb() { cell.bg } else { background };
-                cell.fg = behind.mix(color, 0.3 + 0.7 * age);
+                // It arrives in the light of the moment and settles into its own color.
+                cell.fg = behind.mix(self.motion.shimmer(frame.theme, x).mix(color, age), 0.35 + 0.65 * age);
                 self.motion.keep(80);
             }
         }
@@ -568,6 +586,10 @@ impl Painter {
             }
             let picture = line.starts("• Viewed image ") && frame.is_dim(pane, y, 15, pane.width);
             let proven = source.fg == GREEN || source.fg == RED || branch || picture;
+            if branch && label.starts("Exited (status ") {
+                out.cells[i] = Cell::of(BULLET).fg(palette.bad);
+                return;
+            }
             if proven && DONE_TOOLS.iter().any(|tool| label.starts_word(tool)) {
                 out.cells[i].fg = if source.fg.is_none() { palette.good } else { source.fg };
                 out.cells[i].at = 0;
@@ -585,8 +607,24 @@ impl Painter {
         }
         if source.has(DIM) {
             out.cells[i].at = 0;
+            // A thought is dim as a whole.
+            if !frame.cell(pane, INPUT_COLUMN, y).has(DIM) {
+                self.answer = Some(y);
+            }
         }
         self.prose(frame, out, pane, y);
+    }
+
+    /// Your assistant thinks on the busy line and speaks where its answer starts, in the place of the mark there.
+    fn face(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, working: Option<usize>) {
+        let sent = self.messages.iter().filter(|message| message.0 == pane.left).map(|message| message.3).max().unwrap_or(0);
+        let Some(y) = working.or(self.answer.filter(|&y| y >= sent)) else { return };
+        let is_one = !self.wishes.iter().any(|wish| matches!(wish.look, Look::Face(_)));
+        let is_free = frame.cell(pane, 1, y).is(' ') && !frame.cells(pane, y, 0, FACE).iter().any(|cell| cell.has(LOCKED));
+        if self.pictures && is_one && is_free {
+            out.cells[frame.at(pane, 0, y)] = Cell::default();
+            self.wishes.push(Wish { look: Look::Face(self.motion.face(self.needs_you, working.is_some())), area: (pane.left, y, FACE, 1) });
+        }
     }
 
     /// `Worked for 4s • 1:21 PM`
@@ -603,12 +641,17 @@ impl Painter {
             return false;
         }
         let time = rest.slice(0, size).text();
-        let verb = self.motion.done(format!("{time} {}", clock.as_deref().unwrap_or("undefined")));
+        let (verb, fresh) = self.motion.done(format!("{time} {}", clock.as_deref().unwrap_or("undefined")));
         let mut label = format!("{} {verb} for {time}", arrow.unwrap_or(MOON));
         if let Some(clock) = clock {
             label += &format!(" · {clock}");
         }
-        write(frame, out, pane, y, 0, &letters(&label, soft(frame.theme)).collect::<Vec<_>>(), line.end());
+        let mut cells: Vec<Cell> = letters(&label, soft(frame.theme)).collect();
+        // It takes the place of the busy line, and its light goes out slowly.
+        for (x, cell) in cells.iter_mut().enumerate().filter(|_| fresh > 0.0) {
+            cell.fg = cell.fg.mix(frame.theme.glow(x as f64 / 26.0), fresh);
+        }
+        write(frame, out, pane, y, 0, &cells, line.end());
         true
     }
 
@@ -754,7 +797,7 @@ impl Painter {
             write(frame, out, pane, first + i, 0, row, pane.width);
         }
         if smooth {
-            let look = if self.core_size.is_some() { Look::Badge(0) } else { Look::Companion(Pose::default()) };
+            let look = if self.in_core { Look::Badge(0) } else { Look::Companion(Pose::default()) };
             self.wishes.push(Wish { look, area: (pane.left + 1, first, avatar::COLUMNS, rows.len()) });
         }
         true
@@ -762,7 +805,7 @@ impl Painter {
 
     /// A new chat has the header of Codex, no message and an empty middle, where Codex shows its logo in some windows. That is the
     /// place of the large reactor.
-    fn core_place(&self, frame: &Frame, pane: Pane, block: &Block) -> Option<(usize, usize, usize, usize)> {
+    fn core_place(&self, frame: &Frame, pane: Pane, end: usize) -> Option<(usize, usize, usize, usize)> {
         let all = frame.source.rows;
         let rows = all.saturating_sub(CORE_KEEPS).min(CORE_ROWS) & !1;
         let cols = (rows as f64 * self.shape).round() as usize & !1;
@@ -773,8 +816,8 @@ impl Painter {
         let around = y - 1..y + rows + 1;
         // Below the header there may be a warning or a tip, but nothing that belongs to a chat.
         let is_chat = |y: usize| matches!(frame.row(pane, y).at(0), '•' | '◦' | '›' | '■' | '✓' | '✗' | '$');
-        let is_new = || (0..around.start).find(|&y| frame.header(pane, y).is_some()).is_some_and(|y| !(y + 2..block.start).any(is_chat));
-        let is_free = around.end <= block.start && around.clone().all(|y| frame.is_empty_but_dots(pane, y)) && is_new();
+        let is_new = || (0..around.start).find(|&y| frame.header(pane, y).is_some()).is_some_and(|y| !(y + 2..end).any(is_chat));
+        let is_free = around.end <= end && around.clone().all(|y| frame.is_empty_but_dots(pane, y)) && is_new();
         is_free.then_some((pane.left + (pane.width - cols) / 2, y, cols, rows))
     }
 
@@ -842,28 +885,17 @@ impl Painter {
         is_free(block.start - 1).then_some((pane.left + x, block.start - rows, cols, rows))
     }
 
-    fn input(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, block: &Block) {
+    fn input(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, block: &Block, menu: bool) {
         let palette = &frame.theme.palette;
         let row = frame.mark(pane, block).unwrap_or(block.start + 1);
         let first = frame.cell(pane, 0, row);
         let color = if first.is('!') { palette.shell } else { palette.rule };
-        // While Codex works, a small one swims above the line, when nothing stands on its way.
-        let pulse = self.pulse_place(frame, out, pane, block);
-        let way = block.width.saturating_sub(SWIMMER + pulse.map_or(0, |(_, _, cols, _)| cols + PULSE_GAP + 2));
+        let pulse = if menu { None } else { self.pulse_place(frame, out, pane, block) };
         if let (Some(area), Some((level, step))) = (pulse, self.motion.pulse()) {
             self.wishes.push(Wish { look: Look::Pulse(level, step), area });
         }
-        let is_free = |cell: &Cell| cell.is(' ') && cell.width == 1 && cell.bg.is_none();
-        let first_here = !self.wishes.iter().any(|wish| matches!(wish.look, Look::Swimmer(..)));
-        let swims = self.pictures && first_here && block.start > 0 && frame.cells(pane, block.start - 1, 0, block.width).iter().all(is_free);
-        let swim = self.motion.swim(way).filter(|_| swims);
-        if let Some((at, back, swing)) = swim {
-            let look = Look::Swimmer(swing, (at.fract() * 8.0) as u8, back);
-            self.wishes.push(Wish { look, area: (pane.left + at as usize, block.start - 1, SWIMMER, 1) });
-        }
         for x in 0..block.width {
-            out.cells[frame.at(pane, x, block.start)] =
-                if swim.is_some() { self.motion.wake_light(frame.theme, x, way, color) } else { self.motion.rule(frame.theme, x, block.width, color) };
+            out.cells[frame.at(pane, x, block.start)] = self.motion.rule(frame.theme, x, block.width, color);
             out.cells[frame.at(pane, x, block.end)] = Cell::of('─').fg(self.motion.near_cursor(frame.theme, x as f64, color));
             for y in block.start + 1..block.end {
                 let cell = &mut out.cells[frame.at(pane, x, y)];
@@ -998,6 +1030,38 @@ impl Painter {
                     out.cells[frame.at(pane, plan - 2, y)] = Cell::of('⏸').fg(palette.plan);
                 }
             }
+        }
+    }
+}
+
+/// The first row of the list that opens above the box for `/`, `@` and `$`. Its chosen entry has a strong color, and all of them
+/// explain themselves in the same column.
+fn menu(frame: &Frame, pane: Pane, end: usize) -> Option<usize> {
+    let first = end.saturating_sub(MENU_ROWS);
+    let is_chosen = |y: usize| frame.row(pane, y).at(0) == '›' && frame.cell(pane, 0, y).bg.is_vivid();
+    let chosen = (first..end).rev().take_while(|&y| !frame.row(pane, y).is_blank()).find(|&y| is_chosen(y))?;
+    let line = frame.row(pane, chosen);
+    let gap = line.from(INPUT_COLUMN).find("  ")? + INPUT_COLUMN;
+    let column = gap + line.from(gap).spaces();
+    let is_entry = |y: usize| {
+        let line = frame.row(pane, y);
+        let named = line.spaces() == INPUT_COLUMN && line.slice(column - 2, column).is_blank();
+        (named || line.spaces() == column) && line.at(column) != ' ' && frame.cell(pane, column, y).has(DIM)
+    };
+    let top = (first..=chosen).rev().take_while(|&y| y == chosen || is_entry(y)).last()?;
+    // The one for `@` has a title and tabs above it.
+    let is_title = |y: usize| frame.row(pane, y).trimmed() == "Mentions" && frame.cell(pane, INPUT_COLUMN, y).has(BOLD);
+    Some((top.saturating_sub(MENU_TITLE)..top).find(|&y| is_title(y)).unwrap_or(top))
+}
+
+/// The list lies on its own sheet, so it never runs into the text above it.
+fn sheet(frame: &Frame, out: &mut Grid, pane: Pane, y: usize, width: usize) {
+    let Some(sheet) = frame.theme.message else { return };
+    let chosen = frame.cell(pane, 0, y).bg.is_vivid();
+    for x in 0..width {
+        let cell = &mut out.cells[frame.at(pane, x, y)];
+        if !cell.bg.is_rgb() {
+            cell.bg = if chosen { sheet.mix(frame.theme.palette.menu, CHOSEN) } else { sheet };
         }
     }
 }

@@ -40,7 +40,7 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 
 It wakes up in a reactor with four real facts around it: the model, the branch or folder, the free memory and whether you can talk to it. With your first message it moves next to the title and stays with you.
 
-It looks around while Codex works, opens its eyes wide when Codex needs a decision and smiles when the work is done. Its name is Rock. Yours can have another one:
+Its small face is in the chat too. It thinks on the busy line, then it moves to the answer and speaks along while the words arrive. It opens its eyes wide when Codex needs a decision and smiles when the work is done. Its name is Rock. Yours can have another one:
 
 ```sh
 moonstone set name Luna
@@ -50,9 +50,23 @@ moonstone set name Luna
 
 ![Codex at work](docs/working.png)
 
-A live wave rises when text really arrives. A tiny swimmer crosses the line until the last word is there. New text fades in instead of jumping.
+A live wave rises when text really arrives. New words glow for a moment and settle into the text. When the work is done, nothing jumps: the busy line becomes the finished line in the same place, and every step stays where it was.
 
-### It talks
+### A live conversation
+
+Type `/talk` and press enter. That is all.
+
+1. It says "Yes?" and listens. The dot is red while the microphone is open
+2. You speak. When you pause, your words are sent
+3. Codex works as always, with all its tools
+4. It reads the answer to you, without code and tables, and listens again
+
+Space interrupts it. Esc ends the conversation, and so does typing or saying "goodbye". Permission questions are read to you, but only a key can answer them.
+
+It needs macOS 26 and costs nothing extra: your voice becomes text on your Mac, and Codex gets it like a typed message. Codex has a voice of its own as well, `/voice`. That one is a service of OpenAI and works as before.
+
+### It talks when you are away
+
 
 ```sh
 moonstone set speak on
@@ -97,6 +111,8 @@ moonstone theme ember
 
 ### And the small things
 
+- **Esc twice clears the box.** Up brings the draft back, with its pictures
+- **The list for `/` lies on its own sheet**, so it never runs into the text above it
 - **Drafts never get lost.** Press up to reuse an old prompt with something half typed. Come back down and your draft is there
 - **A useful last line:** model, limits and when they reset, free memory and how full the context is
 - **Questions wait for you**, a soft sound when you are in another window, a second Esc before anything stops: all of it if you [switch it on](#settings)
@@ -133,7 +149,7 @@ moonstone set speak on   # if you want to hear it
 moonstone                # go
 ```
 
-`moonstone setup` adds a few marked lines to `~/.codex/config.toml`. It keeps a backup, reads the result again to prove that nothing else changed and takes exactly those lines out again with `moonstone setup --undo`.
+`moonstone setup` adds a few marked lines to `~/.codex/config.toml`: the status bar, and that Codex does not fold a finished turn, which makes the chat jump. It keeps a backup, reads the result again to prove that nothing else changed and takes exactly those lines out again with `moonstone setup --undo`.
 
 Everything you know from Codex works the same: `moonstone resume`, `moonstone "fix the tests"`, `moonstone --model ...`, `/model`, `/review` and so on. Whatever Moonstone does not know goes straight to Codex.
 
@@ -142,7 +158,8 @@ Everything you know from Codex works the same: `moonstone resume`, `moonstone "f
 | Command | What it does |
 | --- | --- |
 | `moonstone` | Codex with this look. All of Codex's own arguments work |
-| `moonstone setup` | adds the status bar, `--undo` removes it |
+| `/talk`, typed in the box | starts a live conversation |
+| `moonstone setup` | adds the status bar and stops the jump at the end of a turn, `--undo` removes both |
 | `moonstone settings` | shows every setting |
 | `moonstone set <name> <value>` | changes one |
 | `moonstone themes`, `moonstone theme ember` | shows and picks a theme |
@@ -162,7 +179,7 @@ They live in `~/.config/moonstone/config.toml`. A new tab uses the new value.
 | `speaker` | `Daniel` | the system voice it speaks with |
 | `hud` | on | the reactor on an empty screen and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
-| `voice` | on | hold space to talk |
+| `voice` | on | hold space to talk, and `/talk` |
 | `speak` | off | your assistant talks to you |
 | `sound` | off | a soft sound when Codex is done or needs you while you are in another window |
 | `wait_for_me` | off | questions wait for you. In its normal mode Codex can go on without you after two minutes |
@@ -178,6 +195,8 @@ All keys of Codex stay as they are. These are new:
 | Key | What it does |
 | --- | --- |
 | hold space | talk. Esc while you hold it throws the words away |
+| Esc twice | clears the box. Up brings the draft back. In Vim mode Esc is only Vim's |
+| space, while it reads an answer in a conversation | it stops and listens |
 | up, with a draft in the box | an old prompt. Down brings the draft back |
 | Ctrl+Y | the draft, after you have changed an old prompt |
 | Cmd+V or Ctrl+V | attaches a picture you have copied |
@@ -209,7 +228,7 @@ That is also why updates are safe. Moonstone contains no Codex code. If a new Co
 
 Three rules keep it honest:
 
-1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor, the wave and the swimmer use empty space only and go away when text comes.
+1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor and the wave use empty space only and go away when text comes. The small face takes the place of the dot in front of an answer.
 2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above and what you have switched on yourself.
 3. **If anything goes wrong inside Moonstone, its look switches off** and Codex carries on.
 
@@ -221,6 +240,7 @@ Three rules keep it honest:
 - **Text on the screen cannot press keys.** Nothing that a model, a web page or a file prints makes Moonstone type, approve or open something. Only your keys, your clicks and your voice do.
 - **Your name** comes from the account on your computer and stays there.
 - **Speech** is turned into text by the engines of macOS on your Mac. Moonstone saves nothing of it.
+- **The microphone** is only open while you hold space, or in a conversation while the red dot shows. It closes while Codex works, while the voice speaks, when a question opens, after 45 seconds without a word and when you go to another window, if your terminal tells (tmux only does with `focus-events on`). In a conversation what it hears is sent when you pause, so others in the room can be heard too. What Codex may do without asking is still what you have allowed it.
 - **Photos** that Codex cannot read are converted into `~/.cache/moonstone/pictures`, a folder only you can open. The ones older than a week are deleted the next time one is converted.
 - **No shell is involved** when it starts a tool of the system. [Every release](.github/workflows/release.yml) is built on GitHub from this source and comes with a checksum.
 
@@ -283,6 +303,10 @@ Before you send a change, also run `cargo fmt --check` and `cargo clippy --all-t
 
 **Holding space only types spaces.** Talking needs macOS 26 and the Xcode command line tools. Install them and run `./install.sh` again. The first time macOS asks for the microphone.
 
+**The chat still jumps at the end of a turn.** Run `moonstone setup` and open a new tab. If you have set `collapse_turn_details` yourself, your choice stays.
+
+**Live talk says that it needs activity in `tui.terminal_title`.** You have changed Codex's window title. Add `"activity"` to that list: it is how Moonstone knows for certain that Codex is done before it listens again.
+
 **`command not found: moonstone`.** Add `~/.local/bin` to your `PATH`.
 
 **Something looks wrong after an update of Codex.** Run `tests/check.sh`. `MOONSTONE=0 moonstone` or simply `codex` always gives you the original.
@@ -312,7 +336,7 @@ One small Rust program without a framework. Every file does one thing:
 | `src/sprite.rs`, `src/stage.rs` | draws the pictures and puts them on the terminal |
 | `src/hud.rs`, `src/persona.rs` | the facts around the reactor, the greeting and the voice |
 | `src/pictures.rs`, `src/paste.rs` | attached pictures |
-| `src/voice.rs`, `voice/moonstone-voice.swift` | talking |
+| `src/voice.rs`, `src/voice/live.rs`, `voice/moonstone-voice.swift` | talking, and the live conversation |
 | `src/recall.rs`, `src/keys.rs`, `src/answers.rs` | old prompts, keys, answers of the terminal |
 | `src/setup.rs`, `src/statusline.rs`, `src/config.rs` | the status bar and the settings |
 | `src/color.rs`, `src/avatar.rs`, `src/sound.rs` | themes, the companion in blocks, sounds |

@@ -18,7 +18,7 @@ pub fn facts(model: Option<&str>, here: &Path, voice: bool) -> [(&'static str, S
         ("MODEL", model.unwrap_or("Codex").into()),
         place,
         ("MEMORY", free_memory().map_or("unknown".into(), |free| format!("{free}% free"))),
-        ("VOICE", if voice { "hold space" } else { "off" }.into()),
+        ("VOICE", if voice { "hold space · /talk" } else { "off" }.into()),
     ]
 }
 

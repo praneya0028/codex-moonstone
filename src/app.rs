@@ -14,7 +14,7 @@ use crate::recall::Recall;
 use crate::skin::Skin;
 use crate::sound::{News, Sound};
 use crate::stage;
-use crate::voice::Voice;
+use crate::voice::{Room, Voice};
 use crate::{keys, launch, paste};
 
 const FRAME_MS: i64 = 33;
@@ -35,6 +35,9 @@ const WAITED_MS: i64 = 1500;
 const STOPPED_MS: i64 = 3000;
 /// F13, as terminals with the newer keyboard protocol send it.
 const NO_KEY: &[u8] = b"\x1b[57376u";
+/// One more Esc directly after that is only haste. In the empty box it would start to change an old message.
+const HASTE_MS: i64 = 500;
+const CLEARED: &str = "cleared · ↑ brings it back";
 
 /// Milliseconds that only ever go forward, also when the clock of the computer is set back.
 pub fn now() -> i64 {
@@ -58,8 +61,12 @@ struct App {
     hold_until: Option<i64>,
     frame_at: Option<i64>,
     ask_twice: bool,
-    /// Until when a second Esc stops Codex.
+    /// Until when a second Esc stops Codex or clears the box, and which of them it is.
     esc_until: Option<i64>,
+    clears: bool,
+    cleared_at: i64,
+    /// Codex works on your message or asks you something.
+    at_work: bool,
     pasting: bool,
     sound: Sound,
     speaker: Speaker,
@@ -111,6 +118,9 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         frame_at: None,
         ask_twice: config.is_on("ask_twice"),
         esc_until: None,
+        clears: false,
+        cleared_at: 0,
+        at_work: false,
         pasting: false,
         sound: Sound::new(config.is_on("sound")),
         speaker: Speaker::new(config.is_on("speak"), config.speaker.clone()),
@@ -190,6 +200,7 @@ impl App {
         self.skin.speech = None;
         self.skin.note = None;
         self.ask_twice = false;
+        self.speaker.live = false;
         (self.frame_at, self.esc_until) = (None, None);
     }
 
@@ -241,9 +252,12 @@ impl App {
         // You always have the first word.
         if !keys::is_quiet(key) {
             self.speaker.hush();
+            self.voice.forget(CLEARED);
         }
         if keys::is_escape(key) || key == b"\x03" {
             self.stopped_at = time;
+        } else if !keys::is_quiet(key) {
+            self.clears = false;
         }
         let mut key = key;
         let (rest, changed);
@@ -269,18 +283,26 @@ impl App {
             key = &rest;
         }
         // An Esc that was held back turns out to be the first half of an arrow or another special key.
-        if self.esc_until.is_some_and(|until| time - (until - ESC_MS) < SPLIT_MS) && key.starts_with(b"[") {
+        if !self.clears && self.esc_until.is_some_and(|until| time - (until - ESC_MS) < SPLIT_MS) && key.starts_with(b"[") {
             self.input.push(0x1b);
         }
         if !self.pasting
             && let Some(paste) = paste::picture(key)
         {
+            self.voice.take_over(&mut self.skin, time);
             self.skin.pictures.pasted(paste.files, time);
             return self.input.extend_from_slice(&paste.send);
         }
         if self.is_pasting(key) {
+            self.voice.take_over(&mut self.skin, time);
             self.recall.before(key, &self.skin, time, &mut self.input);
             return self.input.extend_from_slice(key);
+        }
+        if keys::is_enter(key)
+            && let Some(letters) = self.skin.talk_command()
+        {
+            self.input.extend(std::iter::repeat_n(0x7f, letters));
+            return self.talk(time);
         }
         if self.voice.handle(key, &mut self.skin, time, &mut self.input) || self.holds_escape(key, time) {
             return;
@@ -293,6 +315,27 @@ impl App {
         } else if self.suspend_until - time < SUSPEND_MS - 100 && !keys::is_quiet(key) {
             // Codex did not act on it, and now something else is going on.
             self.suspend_until = 0;
+        }
+    }
+
+    /// Starts the conversation.
+    fn talk(&mut self, time: i64) {
+        if self.skin.is_codex_talking() {
+            self.voice.note("Codex's own voice is on. /voice stop ends it", time);
+        } else if self.voice.begin(&mut self.skin, time) {
+            (self.speaker.live, self.greeted) = (true, true);
+            self.speaker.say(&persona::ready(&self.skin.you));
+        }
+        self.repaint(time);
+    }
+
+    /// Whether it is your turn to speak.
+    fn room(&mut self) -> Room {
+        match () {
+            _ if self.speaker.is_talking() => Room::Speaking,
+            _ if self.at_work => Room::Busy,
+            _ if self.here == Some(false) || !self.skin.is_box_empty() || self.skin.is_codex_talking() => Room::Taken,
+            _ => Room::Free,
         }
     }
 
@@ -310,8 +353,18 @@ impl App {
     fn look(&mut self, time: i64) {
         let painter = &self.skin.painter;
         let news = self.sound.watch(painter.motion.is_busy(), painter.needs_you, self.here.map(|here| !here), time);
+        let at_work = painter.motion.is_busy() || painter.needs_you;
+        let has_ended = std::mem::replace(&mut self.at_work, at_work) && !at_work;
+        if has_ended {
+            self.voice.answered();
+            // Without the activity in the title nobody knows whether this was the end or only the start of the answer.
+            if self.voice.is_live() && !self.skin.screen.tells_running {
+                self.voice.leave(&mut self.skin);
+                self.voice.note("Live talk needs activity in tui.terminal_title", time);
+            }
+        }
         if self.speaker.is_on() {
-            let Skin { you, name, .. } = &self.skin;
+            let Skin { you, name, painter, .. } = &self.skin;
             if !self.greeted && self.skin.composer.is_some() {
                 self.greeted = true;
                 self.speaker.say(&persona::hello(you, name));
@@ -319,7 +372,9 @@ impl App {
             match news {
                 Some(News::Asks) => self.speaker.say(&persona::question(you, &painter.question)),
                 // You stopped it yourself, so there is nothing to tell.
-                Some(News::Done) if time - self.stopped_at < STOPPED_MS => {}
+                _ if time - self.stopped_at < STOPPED_MS => {}
+                _ if self.voice.is_live() && has_ended => self.speaker.say(&persona::read_out(&self.skin.answer_to_read())),
+                _ if self.voice.is_live() => {}
                 Some(News::Done) => {
                     let answer = persona::first_sentence(&self.skin.last_answer());
                     self.speaker.say(if answer.is_empty() { "Done." } else { &answer });
@@ -349,18 +404,44 @@ impl App {
         inside
     }
 
+    /// Esc twice clears what you typed. The first one also reaches Codex, where it closes a menu.
+    ///
     /// With `ask_twice`, the first Esc while Codex works only asks, and so does the first Ctrl+C that would quit. It never touches menus:
     /// those are open when the box is not a plain line.
     fn holds_escape(&mut self, key: &[u8], time: i64) -> bool {
+        if keys::is_passive(key) {
+            return false;
+        }
         let first = self.esc_until.take().is_none_or(|until| time > until);
         self.skin.note = None;
+        let focused = self.skin.composer.is_some_and(|composer| composer.focused);
+        if !keys::is_escape(key) {
+            self.cleared_at = 0;
+        } else if focused && time - self.cleared_at < HASTE_MS {
+            return true;
+        }
+        let motion = &self.skin.painter.motion;
+        if keys::is_escape(key) && !motion.is_busy() && !motion.just_ended(time) && self.skin.has_draft() {
+            let is_held = key.ends_with(b":2u");
+            if std::mem::replace(&mut self.clears, true) && !first && !is_held {
+                (self.clears, self.cleared_at) = (false, time);
+                // Codex keeps a draft that Ctrl+C clears. In an empty box the same key would close it, so there is always a space.
+                self.input.extend_from_slice(b"\x1b[F\x1b[200~ \x1b[201~\x03");
+                self.voice.note(CLEARED, time);
+                return true;
+            }
+            self.esc_until = Some(time + ESC_MS);
+            self.skin.note = Some("esc again to clear".into());
+            self.repaint(time);
+            return false;
+        }
         if !self.ask_twice || !first {
             return false;
         }
         let line = self.skin.typed();
         let note = match self.skin.painter.motion.is_busy() {
             true if line.is_some() && keys::is_escape(key) => "press esc again to stop",
-            false if line.as_deref() == Some("") && matches!(key, b"\x03" | b"\x1b[99;5u" | b"\x1b[99;5:1u") => "press ctrl+c again to quit",
+            false if line.as_deref() == Some("") && keys::is_interrupt(key) => "press ctrl+c again to quit",
             _ => return false,
         };
         self.esc_until = Some(time + ESC_MS);
@@ -427,9 +508,15 @@ impl App {
         }
         if is_due(self.esc_until) {
             self.esc_until = None;
+            self.clears = false;
             self.skin.note = None;
             self.repaint(time);
         }
+        if self.voice.is_live() {
+            let room = self.room();
+            self.voice.enter(room, time);
+        }
+        self.speaker.live = self.voice.is_live();
         let speaking = self.skin.speech.is_some() || (self.skin.note.is_some() && self.esc_until.is_none());
         if speaking || self.voice.due(time).is_some() {
             self.voice.tick(&mut self.skin, time, &mut self.input);
@@ -451,6 +538,7 @@ impl App {
     /// Codex's own terminal hides its Ctrl+Z from the shell, so stop here at the point where Codex hands the screen back.
     fn suspend(&mut self) {
         (self.suspend_at, self.left_at, self.suspend_until) = (None, None, 0);
+        self.voice.leave(&mut self.skin);
         if !self.child.signal(libc::SIGSTOP) {
             return;
         }

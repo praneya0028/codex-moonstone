@@ -579,34 +579,67 @@ fn ring(picture: &mut Picture, at: f32, glow: Rgb, float: f32, near: bool) {
     }
 }
 
-/// The small one that swims along the input line while Codex works. `at` moves it to the right inside its picture, in cells.
-pub fn swimmer(theme: &Theme, swing: u8, at: f32, left: bool, size: (usize, usize)) -> Picture {
-    let mut picture = Picture::new(size, (32.0, 16.0));
+/// Only its face, in a square of two cells. Few and large shapes, so it is clear at sixteen pixels.
+pub fn face(name: &str, theme: &Theme, pose: Pose, size: (usize, usize)) -> Picture {
+    // A little room on the right keeps it apart from the words.
+    let mut picture = Picture::new(size, (18.0, 16.0));
+    picture.corner.0 = 0.0;
     let (body, lit) = (rgb(theme.palette.body), rgb(theme.palette.lit));
-    let light = mix(lit, WHITE, 0.3);
-    let swing = turn(swing);
-    let x = 12.0 + at * 8.0;
-    let forward = if left { -1.0 } else { 1.0 };
-    let push = swing.cos();
-    for (i, y) in [4.6f32, 8.0, 11.4].into_iter().enumerate() {
-        let points: Vec<(f32, f32)> = (0..=5)
-            .map(|step| {
-                let back = step as f32 / 5.0;
-                (x - forward * (1.0 + back * (7.5 + push)), y + (swing - back * 3.0 + i as f32).sin() * 1.3 * back)
-            })
-            .collect();
-        picture.line(&points, 1.15, 0.5, move |px, _| (mix(body, light, 0.3), 1.0 - ((x - px) * forward / 9.5).clamp(0.0, 0.8)));
-    }
-    let (rx, ry) = (5.6 + push * 0.5, 6.4 - push * 0.5);
-    let bell = move |px: f32, py: f32| {
-        let (u, v) = ((px - x) * forward / rx, (py - 8.0) / ry);
-        let dome = ((u * u + v * v).sqrt() - 1.0) * 5.6;
-        dome.max(-(px - x) * forward - 1.6)
+    let is_armor = name == "armor";
+    // While it thinks, a light runs around it.
+    let small = if let Some(orbit) = pose.orbit {
+        let (at, glow) = (turn(orbit), if is_armor { POWER } else { rgb(theme.palette.aurora[3]) });
+        let circle = |x: f32, y: f32| (((x - 8.0).powi(2) + (y - 8.0).powi(2)).sqrt() - 7.3).abs() - 0.62;
+        picture.fill((0.0, 0.0, 16.0, 16.0), circle, move |x, y| {
+            let behind = (at - (y - 8.0).atan2(x - 8.0)).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+            let bright = (1.0 - behind * 1.35).max(0.0).powi(2);
+            (mix(glow, WHITE, bright * 0.7), 0.12 + bright * 0.88)
+        });
+        0.76
+    } else {
+        1.0
     };
-    picture.fill((x - 8.0, 0.0, x + 8.0, 16.0), bell, move |px, py| (mix(light, body, (((px - x + 1.5).powi(2) + (py - 4.0).powi(2)).sqrt() - 1.0) / 6.0), 1.0));
-    for y in [6.2f32, 10.2] {
-        picture.oval((x + forward * 2.2, y), (1.15, 1.35), 0.0, |_, _| (INK, 1.0));
-        picture.oval((x + forward * 2.2 - 0.35, y - 0.45), (0.42, 0.45), 0.0, |_, _| (WHITE, 1.0));
+    let to = move |x: f32, y: f32| (8.0 + (x - 8.0) * small, 8.0 + (y - 8.0) * small);
+    let head = move |x: f32, y: f32| {
+        let (u, v) = ((x - 8.0) / (7.5 * small), (y - 8.0) / (7.6 * small));
+        ((u.abs().powf(2.6) + v.abs().powf(2.5)).powf(0.39) - 1.0) * 7.5 * small
+    };
+    if is_armor {
+        picture.fill((0.0, 0.0, 16.0, 16.0), head, move |_, y| (mix(PLATE[0], PLATE[1], (y - 1.0) / 6.0), 1.0));
+        let plate = move |x: f32, y: f32| {
+            let (u, v) = (((x - 8.0) / small).abs(), (y - 8.0) / small);
+            ((-3.9 + (u - 3.4).max(0.0) * -0.5) - v).max(u - if v < 2.6 { 5.5 } else { 5.5 - (v - 2.6) * 0.95 }).max(v - 6.3) * small
+        };
+        picture.fill((0.0, 0.0, 16.0, 16.0), plate, move |_, y| (mix(FACE[0], FACE[1], (y - 3.5) / 6.0), 1.0));
+        let (x, y) = to(8.0, 2.3);
+        picture.oval((x, y), (1.25 * small, 1.05 * small), 0.0, |_, _| (CORE_LIGHT, 1.0));
+    } else {
+        picture.fill((0.0, 0.0, 16.0, 16.0), head, move |x, y| (mix(mix(lit, WHITE, 0.3), body, ((x - 5.0).powi(2) + (y - 3.0).powi(2)).sqrt() / 10.0), 1.0));
+    }
+    let look = pose.look as f32 * 0.3;
+    for side in [-1.0f32, 1.0] {
+        let (x, y) = to(8.0 + side * 2.75 + look, 7.7);
+        let wide = 1.75 * small;
+        match pose.eyes {
+            Eyes::Closed => picture.line(&[(x - wide, y + 0.3), (x + wide, y + 0.3)], 0.5, 0.5, |_, _| (INK, 1.0)),
+            Eyes::Happy => picture.line(&[(x - wide, y + 0.8), (x, y - 0.9), (x + wide, y + 0.8)], 0.62, 0.62, |_, _| (INK, 1.0)),
+            Eyes::Open | Eyes::Wide => {
+                let tall = if pose.eyes == Eyes::Wide { 2.2 } else { 1.8 } * small;
+                picture.oval((x, y), (wide + 0.25, tall + 0.25), 0.0, |_, _| (INK, 1.0));
+                let (inner, light) = if is_armor { (0.72, mix(POWER, CORE_LIGHT, 0.55)) } else { (0.4, WHITE) };
+                picture.oval((x, y - if is_armor { 0.0 } else { 0.5 }), (wide * inner, tall * inner), 0.0, move |_, _| (light, 1.0));
+            }
+        }
+    }
+    let (x, y) = to(8.0 + look * 0.5, 11.9);
+    if pose.mouth > 0 {
+        picture.oval((x, y), (1.9 * small, (0.45 + pose.mouth as f32 * 0.42) * small), 0.0, |_, _| (INK, 1.0));
+        if is_armor {
+            picture.oval((x, y), (1.25 * small, (0.1 + pose.mouth as f32 * 0.3) * small), 0.0, |_, _| (POWER, 1.0));
+        }
+    } else {
+        let bend = if pose.eyes == Eyes::Happy { 0.8 } else { 0.35 } * small;
+        picture.line(&[(x - 1.8 * small, y - bend), (x, y + bend), (x + 1.8 * small, y - bend)], 0.42, 0.42, |_, _| (INK, 0.95));
     }
     picture
 }
@@ -843,10 +876,15 @@ mod tests {
                 }
             }
         }
-        if let Ok(dir) = std::env::var("SPRITES") {
-            for i in 0..8u8 {
-                std::fs::write(format!("{dir}/swim{i}.png"), swimmer(&theme, i * 8, i as f32 / 8.0, i > 3, (64, 32)).png(1.0)).unwrap();
+        // The small face: clear, never cut off, and light enough to move while you type.
+        for name in ["armor", "jelly"] {
+            for pose in [poses[0], Pose { orbit: Some(8), ..open }, Pose { mouth: 3, ..open }] {
+                let picture = face(name, &theme, pose, (32, 32));
+                let filled = picture.pixels.iter().filter(|pixel| pixel[3] > 0.5).count();
+                assert!(filled > 300 && picture.png(1.0).len() < 2200, "{name}: {filled}, {}", picture.png(1.0).len());
             }
+        }
+        if let Ok(dir) = std::env::var("SPRITES") {
             theme = Theme::named(&std::env::var("THEME").unwrap_or_default());
             theme.set(Some(Color::rgb(if std::env::var("LIGHT").is_ok() { 0xffffff } else { 0x24272e })), None);
             let who = "armor";

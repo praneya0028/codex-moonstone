@@ -7,7 +7,7 @@ use crate::grid::*;
 use crate::hud;
 use crate::keys;
 use crate::line::Line;
-use crate::paint::{Composer, Cursor, Frame, INPUT_COLUMN, Painter};
+use crate::paint::{Composer, Cursor, Frame, INPUT_COLUMN, MENU_ROWS, Painter};
 use crate::persona;
 use crate::pictures::Pictures;
 use crate::screen::{Placed, Screen};
@@ -22,6 +22,10 @@ type Area = (usize, usize, usize, usize);
 
 const FRAME_END: &[u8] = b"\x1b[?2026l";
 const CALM_MS: i64 = 400;
+/// The command that starts a conversation. Codex has none with this name.
+const TALK: &str = "/talk";
+/// Codex shows its own voice in one of the last rows.
+const CODEX_VOICE_ROWS: usize = 12;
 
 /// Spoken words that Codex does not have yet, or that are still turning from gray to solid.
 #[derive(Clone, Default)]
@@ -305,12 +309,14 @@ impl Skin {
                 self.painter.wishes.retain(|wish| wish.area.1 + wish.area.3 <= top || wish.area.1 > composer.end);
             }
         }
-        if let Some(note) = &self.note {
+        if let Some(note) = self.note.clone().or_else(|| self.hint()) {
             let label = self.screen.cells(&format!(" {note} "));
             if composer.width > label.len() + 2 {
                 let first = top * self.canvas.cols + composer.left + composer.width - label.len() - 2;
                 for (i, cell) in label.into_iter().enumerate() {
-                    self.canvas.cells[first + i] = cell.at(BOLD).fg(self.painter.motion.shimmer(&self.theme, i));
+                    // This mark only stands there while the microphone is open.
+                    let color = if cell.is('●') { self.theme.palette.bad } else { self.painter.motion.shimmer(&self.theme, i) };
+                    self.canvas.cells[first + i] = cell.at(BOLD).fg(color);
                 }
             }
         }
@@ -481,23 +487,113 @@ impl Skin {
         rows.map(|y| self.screen.text(&self.screen.grid.row(y)[left + INPUT_COLUMN..right])).collect::<Vec<_>>().join(" ")
     }
 
-    /// What is typed in the box, or nothing when it is not one plain line: menus, files, pictures and long text stay with Codex.
-    pub fn typed(&self) -> Option<String> {
+    /// The answer to your last message as words to listen to, without code and tables. Of one that is longer than the screen it is the
+    /// last part.
+    pub fn answer_to_read(&self) -> String {
+        let Some(composer) = self.composer else { return String::new() };
+        let (left, right) = (composer.left, composer.left + composer.width);
+        let row = |y: usize| Line(&self.text[y][left..right]);
+        let sent = self.painter.messages.iter().filter(|message| message.0 == left).map(|message| message.3).max().unwrap_or(0);
+        let is_dim = |y: usize| self.screen.grid.row(y)[left..right].iter().all(|cell| cell.is(' ') || cell.has(DIM));
+        let is_end = |y: usize| row(y).has("Worked for ") && is_dim(y);
+        let start = self.painter.answer.filter(|&y| y >= sent);
+        // Your message is far above, and so is the start of the answer.
+        let is_long = start.is_none() && sent <= 2;
+        let Some(first) = start.or_else(|| (sent + 1..composer.start).find(|&y| is_long && row(y).is_blank())) else { return String::new() };
+        let mut parts: Vec<String> = vec![String::new()];
+        for y in (first..composer.start).take_while(|&y| !is_end(y)) {
+            let line = row(y).from(INPUT_COLUMN);
+            if y > first && !row(y).slice(0, INPUT_COLUMN).is_blank() {
+                break;
+            }
+            let cells = &self.screen.grid.row(y)[left + INPUT_COLUMN..right];
+            let text = self.screen.text(cells);
+            let words = text.trim().trim_start_matches(['•', '#', '>', ' ']);
+            // Code has its own colors everywhere, and a table has wide gaps.
+            let is_plain = cells.iter().any(|cell| cell.fg.is_none() && !cell.is(' ') && cell.width > 0);
+            let is_read = is_plain && !text.trim().contains("   ") && words.chars().any(char::is_alphanumeric);
+            let is_new = !is_read || line.is_blank() || words.len() < text.trim().len() || line.from(line.spaces()).digits() > 0;
+            if is_new {
+                parts.push(String::new());
+            }
+            if is_read && let Some(part) = parts.last_mut() {
+                *part += if part.is_empty() { "" } else { " " };
+                *part += words;
+            }
+        }
+        parts.retain(|part| !part.is_empty());
+        if is_long {
+            parts = parts.pop().map(|last| vec!["The full answer is on your screen.".into(), last]).unwrap_or_default();
+        }
+        // The voice only pauses where a sentence ends.
+        parts.iter().map(|part| if part.ends_with(['.', '!', '?', ':']) { part.clone() } else { format!("{part}.") }).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The text in the box when that is one row, or nothing.
+    fn line(&self) -> Option<String> {
         let Composer { start, mark, end, left, width, focused, cursor_x } = self.composer?;
-        let above = |y: usize| Line(&self.text[y][left..left + width]).is_blank();
         let row = &self.screen.grid.row(start + 1)[left..left + width];
-        if !focused || mark != start + 1 || end - start != 2 || (start > 0 && !above(start - 1)) || !row[0].is('›') {
+        if !focused || mark != start + 1 || end - start != 2 || !row[0].is('›') {
             return None;
         }
         let is_empty = |cell: &Cell| cell.is(' ') || cell.has(DIM) || cell.is_star(row[0].fg);
         let end_of_text = row.iter().rposition(|cell| cell.width > 0 && !is_empty(cell)).map_or(0, |x| x + (row[x].width as usize));
         let shown = end_of_text.max(cursor_x.saturating_sub(left)).clamp(INPUT_COLUMN, width);
         let cells: Vec<Cell> = row[INPUT_COLUMN..shown].iter().map(|cell| if is_empty(cell) && cell.width > 0 { Cell::default() } else { *cell }).collect();
-        let text = self.screen.text(&cells);
-        // In Vim's normal mode the same keys mean something else.
-        let is_vim = |line: &Vec<char>| ["NORMAL", "REPLACE"].iter().any(|mode| Line(line).has_word(mode));
-        let native = text.starts_with(['/', '!']) || text.contains(['@', '$', '[']) || self.text[end + 1..].iter().any(is_vim);
-        (!native).then_some(text)
+        Some(self.screen.text(&cells))
+    }
+
+    /// In Vim's modes the same keys mean something else.
+    fn has_mode(&self, modes: &[&str]) -> bool {
+        self.composer.is_some_and(|composer| self.text[composer.end + 1..].iter().any(|line| modes.iter().any(|mode| Line(line).has_word(mode))))
+    }
+
+    /// What is typed in the box, or nothing when it is not one plain line: menus, files, pictures and long text stay with Codex.
+    pub fn typed(&self) -> Option<String> {
+        let Composer { start, left, width, .. } = self.composer?;
+        let text = self.line()?;
+        let is_open = start > 0 && !Line(&self.text[start - 1][left..left + width]).is_blank();
+        let native = text.starts_with(['/', '!']) || text.contains(['@', '$', '[']) || self.has_mode(&["NORMAL", "REPLACE"]);
+        (!is_open && !native).then_some(text)
+    }
+
+    pub fn is_box_empty(&self) -> bool {
+        self.line().as_deref() == Some("")
+    }
+
+    /// The command of ours that stands in the box, with the letters to take away.
+    pub fn talk_command(&self) -> Option<usize> {
+        let text = self.line().filter(|text| text.trim_end() == TALK)?;
+        let composer = self.composer?;
+        let at_end = composer.cursor_x == composer.left + INPUT_COLUMN + text.len();
+        // Codex lists only commands it knows. If it ever has this one, it is Codex's.
+        let is_ours = !self.text[..composer.start].iter().rev().take(MENU_ROWS).any(|line| Line(line).has(&format!("› {TALK}")));
+        (at_end && is_ours && self.has_voice && !self.has_mode(&["NORMAL", "REPLACE"])).then_some(text.len())
+    }
+
+    /// Whether anything of yours is in the box: text of any length, a command or a picture.
+    pub fn has_draft(&self) -> bool {
+        let Some(composer) = self.composer.filter(|composer| composer.focused) else { return false };
+        let ink = self.screen.grid.row(composer.mark)[composer.left].fg;
+        let is_text = |cell: &Cell| !cell.is(' ') && cell.width > 0 && !cell.has(DIM) && !cell.is_star(ink);
+        let has_text = |y: usize| self.screen.grid.row(y)[composer.left + INPUT_COLUMN..composer.left + composer.width].iter().any(is_text);
+        (composer.mark..composer.end).any(has_text) && !self.has_mode(&["NORMAL", "INSERT", "REPLACE"])
+    }
+
+    /// Codex has a voice of its own, `/voice`. While that is on, ours is silent.
+    pub fn is_codex_talking(&self) -> bool {
+        self.text.iter().rev().take(CODEX_VOICE_ROWS).any(|line| Line(line).has("/voice stop"))
+    }
+
+    /// What the talk command does, as soon as you begin to type it.
+    fn hint(&self) -> Option<String> {
+        let line = self.line().filter(|line| self.has_voice && line.starts_with('/'))?;
+        let who = if self.name.is_empty() { "Moonstone" } else { &self.name };
+        match line.trim_end() {
+            "/t" | "/ta" | "/tal" | TALK => Some(format!("{TALK} · speak with {who}, hands-free")),
+            "/vo" | "/voi" | "/voic" | "/voice" => Some(format!("/voice is Codex's own · {TALK} is {who}")),
+            _ => None,
+        }
     }
 
     /// Adds the space a spoken phrase needs next to words that are already typed.
@@ -1336,18 +1432,7 @@ mod tests {
 
     #[test]
     fn the_wave_makes_room_for_text() {
-        let wave = |chat: &[(usize, &str)]| {
-            let mut skin = Skin::new(120, 30, "");
-            skin.learn(DARK);
-            (skin.painter.pictures, skin.painter.hud) = (true, true);
-            skin.pictures.cell = (2.0, 4.0);
-            let rows: String = chat.iter().map(|(y, text)| format!("\x1b[{};1H\x1b[0m{text}", y + 1)).collect();
-            let screen = scene(120, 30, 1, true).replace("\x1b[?2026l", &format!("{rows}\x1b[27;3H\x1b[?2026l"));
-            for time in [1_000_000, 1_002_000] {
-                skin.feed(format!("\x1b[?1049h{screen}").as_bytes(), time, &mut Vec::new());
-            }
-            skin.stage.areas()[2]
-        };
+        let wave = wave_at;
         let long = "word ".repeat(23);
         assert_eq!(wave(&[]), Some((82, 23, 36, 2)));
         // Behind the working line, up to the right edge.
@@ -1356,10 +1441,112 @@ mod tests {
     }
 
     #[test]
-    fn swims_only_where_nothing_stands() {
-        assert!(at_work(&[], true).stage.areas()[1].is_some());
-        assert!(at_work(&[(24, "                                                            queued message")], true).stage.areas()[1].is_none());
-        assert!(at_work(&[(24, "\x1b_Ga=T,t=d,f=100,c=80,r=1,q=2,i=9,m=0,C=1;AAAA\x1b\\")], true).stage.areas()[1].is_none());
+    fn its_face_thinks_and_answers() {
+        let face = |chat: &[(usize, &str)], working: bool| at_work(chat, working).stage.areas()[1];
+        // On the busy line first, then where the last answer starts.
+        assert_eq!(face(&[], true), Some((0, 23, 2, 1)));
+        let answer = (11, "\x1b[2m•\x1b[0m The new one.");
+        assert_eq!(face(&[answer], true), Some((0, 23, 2, 1)));
+        assert_eq!(face(&[answer], false), Some((0, 11, 2, 1)));
+        // Not next to a thought or a tool.
+        assert_eq!(face(&[(11, "\x1b[2m• \x1b[3mA thought")], false), None);
+        assert_eq!(face(&[(11, "\x1b[32m•\x1b[0m \x1b[1mRan\x1b[0m ls")], false), None);
+        let skin = at_work(&[answer], false);
+        assert_eq!(skin.shown.row(11)[..6].iter().map(Cell::column).collect::<String>(), "  The ");
+    }
+
+    /// The list for `/` over a chat that comes right up to it.
+    fn menu_rows() -> Vec<(usize, String)> {
+        let entry = |name: &str, text: &str| format!("  {name:<10}\x1b[2m{text}");
+        let chosen = format!("\x1b[48;2;99;168;248m{:<80}", "› /model    choose a model");
+        vec![
+            (19, "  /usr/bin  is a folder".into()),
+            (20, chosen),
+            (21, entry("/fast", "2x speed")),
+            (22, entry("/ide", "your editor")),
+            (23, entry("/vim", "Vim keys")),
+            (24, entry("/keymap", "keys")),
+        ]
+    }
+
+    #[test]
+    fn a_menu_has_its_own_sheet() {
+        let rows = menu_rows();
+        let rows: Vec<(usize, &str)> = rows.iter().map(|(y, text)| (*y, text.as_str())).collect();
+        let skin = at_work(&rows, false);
+        let sheet = skin.theme.message.unwrap();
+        for y in 21..=24 {
+            assert!(skin.shown.row(y).iter().all(|cell| cell.bg == sheet), "row {y}");
+        }
+        assert!(skin.shown.row(20).iter().all(|cell| cell.bg.is_rgb() && cell.bg != sheet));
+        assert!(skin.shown.row(19).iter().all(|cell| cell.bg.is_none()), "the chat is not part of it");
+        // While Codex works, the wave leaves when the list opens.
+        let working = (18, "\x1b[1m•\x1b[22m Working \x1b[2m(3s • esc to interrupt)");
+        assert!(wave_at(&[working, (23, "\x1b[2K")]).is_some());
+        assert_eq!(wave_at(&[&[working][..], &rows].concat()), None);
+    }
+
+    fn wave_at(chat: &[(usize, &str)]) -> Option<Area> {
+        let mut skin = Skin::new(120, 30, "");
+        skin.learn(DARK);
+        (skin.painter.pictures, skin.painter.hud) = (true, true);
+        skin.pictures.cell = (2.0, 4.0);
+        let rows: String = chat.iter().map(|(y, text)| format!("\x1b[{};1H\x1b[0m{text}", y + 1)).collect();
+        let screen = scene(120, 30, 1, true).replace("\x1b[?2026l", &format!("{rows}\x1b[27;3H\x1b[?2026l"));
+        for time in [1_000_000, 1_002_000] {
+            skin.feed(format!("\x1b[?1049h{screen}").as_bytes(), time, &mut Vec::new());
+        }
+        skin.stage.areas()[2]
+    }
+
+    #[test]
+    fn reads_an_answer_without_code_and_tables() {
+        let edge = format!("\x1b[48;2;71;73;79m{}", " ".repeat(80));
+        let sent = format!("{edge}\r\x1b[1m›\x1b[22m and now?");
+        let answer = [
+            (3, edge.as_str()),
+            (4, sent.as_str()),
+            (5, edge.as_str()),
+            (7, "\x1b[2m•\x1b[0m \x1b[1mTwo files\x1b[0m changed, and the"),
+            (8, "  tests pass."),
+            (10, "\x1b[2C\x1b[38;2;166;227;161mlet x = 1;"),
+            (12, "  Name     Size"),
+            (13, "  1. Open the page"),
+            (14, "  2. Look at it"),
+            (16, "\x1b[2m  Worked for 3s • 1:21 PM"),
+        ];
+        assert_eq!(at_work(&answer, false).answer_to_read(), "Two files changed, and the tests pass. 1. Open the page. 2. Look at it.");
+        // Its start is above the screen.
+        assert_eq!(
+            at_work(&[(3, "  middle of it"), (5, "  All is well now."), (7, "\x1b[2m  Worked for 3s • 1:21 PM")], false).answer_to_read(),
+            "The full answer is on your screen. All is well now."
+        );
+        assert_eq!(at_work(&answer[..3], false).answer_to_read(), "");
+    }
+
+    #[test]
+    fn knows_a_draft_and_the_talk_command() {
+        let mut skin = at_work(&[], false);
+        skin.has_voice = true;
+        let mut typed = |text: &str, footer: &str| {
+            let frame = format!(
+                "\x1b[?2026h\x1b[27;3H\x1b[0;48;2;62;64;71m\x1b[K\x1b[27;3H{text}\x1b[s\x1b[0m\x1b[30;1H\x1b[K{footer}\x1b[27;{}H\x1b[?2026l",
+                3 + text.chars().filter(|ch| !ch.is_control()).count()
+            );
+            skin.feed(frame.as_bytes(), 1_010_000, &mut Vec::new());
+            (skin.has_draft(), skin.talk_command(), skin.is_box_empty())
+        };
+        assert_eq!(typed("hello @file [x]", ""), (true, None, false));
+        assert_eq!(typed("/talk", ""), (true, Some(5), false));
+        assert_eq!(typed("/talk ", ""), (true, Some(6), false));
+        assert_eq!(typed("/talks", ""), (true, None, false));
+        assert_eq!(typed("say /talk", ""), (true, None, false));
+        assert_eq!(typed("", ""), (false, None, true));
+        assert_eq!(typed("hello", "  INSERT"), (false, None, false));
+        // One day Codex may have a command with this name.
+        assert_eq!(typed("/talk", "").1, Some(5));
+        skin.feed("\x1b[?2026h\x1b[25;1H\x1b[0;48;2;99;168;248m› /talk  its own\x1b[27;8H\x1b[?2026l".as_bytes(), 1_010_000, &mut Vec::new());
+        assert_eq!((skin.is_box_empty(), skin.has_draft(), skin.talk_command()), (false, true, None));
     }
 
     #[test]

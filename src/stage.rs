@@ -1,4 +1,4 @@
-//! Puts the companion and the swimmer on the terminal as real pictures. Equal moments are drawn once and kept, so a longer wait costs
+//! Puts the companion on the terminal as real pictures. Equal moments are drawn once and kept, so a longer wait costs
 //! nothing after the first two seconds.
 
 use std::collections::HashMap;
@@ -23,8 +23,8 @@ const LARGEST_CELL: f64 = 64.0;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Look {
     Companion(Pose),
-    /// Its swing, how far it is on the way to the next cell in eighths, and whether it swims to the left.
-    Swimmer(u8, u8, bool),
+    /// Its face where an answer starts, in two cells.
+    Face(Pose),
     /// The live wave: how much happens, and where it is in its turn.
     Pulse(u8, u8),
     /// The small reactor next to the title.
@@ -44,7 +44,7 @@ impl Wish {
     fn actor(&self) -> usize {
         match self.look {
             Look::Companion(_) | Look::Badge(_) => 0,
-            Look::Swimmer(..) => 1,
+            Look::Face(_) => 1,
             Look::Pulse(..) => 2,
             Look::Core(_) => 3,
         }
@@ -183,9 +183,9 @@ impl Stage {
             if self.shown[actor] == Some(*wish) && !is_due {
                 continue;
             }
-            // A letter goes first. As long as you type, only the tiny swimmer moves.
+            // A letter goes first. As long as you type, only the tiny face moves.
             let is_in_place = self.shown[actor].is_some_and(|shown| shown.area == wish.area);
-            if is_typing && is_in_place && !is_due && !matches!(wish.look, Look::Swimmer(..)) {
+            if is_typing && is_in_place && !is_due && actor != 1 {
                 waits = true;
                 continue;
             }
@@ -199,13 +199,13 @@ impl Stage {
                 self.kept.entry((wish.look, cols, rows)).or_insert_with(|| {
                     let (wide, tall) = cell_of(cell);
                     let large = f64::max(tall, wide * 2.0);
-                    let small = matches!(wish.look, Look::Companion(_) | Look::Swimmer(..) | Look::Badge(_));
+                    let small = matches!(wish.look, Look::Companion(_) | Look::Face(_) | Look::Badge(_));
                     // Twice as fine as the screen when its cells are small, so the little ones are sharp on every display.
                     let fine = if large < 28.0 && small { 2.0 } else { (LARGEST_CELL / large).min(1.0) };
                     let size = ((cols as f64 * wide * fine).round() as usize, (rows as f64 * tall * fine).round() as usize);
                     let picture = base64(&match wish.look {
                         Look::Companion(pose) => sprite::companion(name, theme, pose, size).png(pose.wake as f32 / 16.0),
-                        Look::Swimmer(swing, at, left) => sprite::swimmer(theme, swing, at as f32 / 8.0, left, size).png(1.0),
+                        Look::Face(pose) => sprite::face(name, theme, pose, size).png(1.0),
                         Look::Pulse(level, step) => sprite::pulse(theme, level as usize, step as usize, (cols, rows), size).png(1.0),
                         Look::Badge(step) => sprite::badge(theme, step as usize, size).png(1.0),
                         Look::Core(_) => Vec::new(),
