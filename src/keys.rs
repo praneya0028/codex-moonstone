@@ -50,6 +50,15 @@ pub struct Mouse {
 }
 
 impl Mouse {
+    fn report(&self, x: usize) -> Vec<u8> {
+        format!("\x1b[<{};{};{}{}", self.button, x + 1, self.y + 1, if self.down { 'M' } else { 'm' }).into_bytes()
+    }
+
+    /// The wheel: up or down.
+    pub fn wheel(&self) -> Option<bool> {
+        (self.down && self.button & !28 >= 64 && self.button & 3 < 2).then_some(self.button & 1 == 0)
+    }
+
     pub fn is_left_down(&self) -> bool {
         self.button == 0 && self.down
     }
@@ -70,10 +79,21 @@ pub fn mouse(part: &[u8]) -> Option<Mouse> {
 
 /// A mouse report for a program that knows fewer columns than the window has. Nothing is left of a click outside of them, but letting
 /// go, dragging and the wheel still count at the edge.
-pub fn within(part: &[u8], cols: usize) -> Option<Vec<u8>> {
-    let Some(Mouse { button, down, x, y }) = mouse(part).filter(|mouse| mouse.x >= cols) else { return Some(part.into()) };
-    let is_click = down && button < 32;
-    (!is_click).then(|| format!("\x1b[<{button};{};{}{}", cols.min(x), y + 1, if down { 'M' } else { 'm' }).into_bytes())
+pub fn within(part: &[u8], columns: std::ops::Range<usize>) -> Option<Vec<u8>> {
+    let Some(mouse) = mouse(part).filter(|mouse| !columns.contains(&mouse.x)) else { return Some(part.into()) };
+    let is_click = mouse.down && mouse.button < 32;
+    (!is_click).then(|| mouse.report(mouse.x.clamp(columns.start, columns.end - 1)))
+}
+
+/// The same report for a program whose first column is this one.
+pub fn from_column(part: &[u8], left: usize) -> Vec<u8> {
+    mouse(part).map_or_else(|| part.into(), |mouse| mouse.report(mouse.x.saturating_sub(left)))
+}
+
+/// Where the cursor is, `ESC [ 12 ; 40 R`, for a program whose first column is this one.
+pub fn place_from_column(part: &[u8], left: usize) -> Option<Vec<u8>> {
+    let (row, column) = std::str::from_utf8(part.strip_prefix(b"\x1b[")?.strip_suffix(b"R")?).ok()?.split_once(';')?;
+    Some(format!("\x1b[{};{}R", row.parse::<usize>().ok()?, column.parse::<usize>().ok()?.saturating_sub(left).max(1)).into_bytes())
 }
 
 /// Letting a key go, which some terminals report.
@@ -97,6 +117,23 @@ pub fn is_report(input: &[u8]) -> bool {
 /// Only reports and key releases, so nobody has pressed anything.
 pub fn is_passive(input: &[u8]) -> bool {
     !input.is_empty() && parts(input).iter().all(|part| is_report(part) || is_release(part))
+}
+
+/// Like `parts`, with every letter in one piece, however many bytes it has.
+pub fn letters(input: &[u8]) -> Vec<&[u8]> {
+    let mut letters: Vec<&[u8]> = Vec::new();
+    let (mut from, mut to) = (0, 0);
+    for part in parts(input) {
+        let goes_on = matches!(part, [0x80..=0xbf]) && input[from..to].first().is_some_and(|byte| *byte >= 0xc0);
+        if goes_on {
+            letters.pop();
+        } else {
+            from = to;
+        }
+        to += part.len();
+        letters.push(&input[from..to]);
+    }
+    letters
 }
 
 /// Reports, key releases and left or right: none of them change the text.
@@ -214,13 +251,25 @@ mod tests {
 
     #[test]
     fn clicks_next_to_codex_are_not_for_it() {
-        let within = |part: &str| within(part.as_bytes(), 100).map(|part| String::from_utf8(part).unwrap());
+        let within = |part: &str| within(part.as_bytes(), 0..100).map(|part| String::from_utf8(part).unwrap());
         assert_eq!(within("\x1b[<0;100;5M").as_deref(), Some("\x1b[<0;100;5M"));
         assert_eq!(within("\x1b[<0;101;5M"), None);
         // A selection that ends outside, and the wheel.
         assert_eq!(within("\x1b[<0;140;5m").as_deref(), Some("\x1b[<0;100;5m"));
         assert_eq!((within("\x1b[<32;140;5M").as_deref(), within("\x1b[<65;140;5M").as_deref()), (Some("\x1b[<32;100;5M"), Some("\x1b[<65;100;5M")));
         assert_eq!(within("a").as_deref(), Some("a"));
+        // With something on its left as well.
+        assert_eq!(super::within(b"\x1b[<0;5;5M", 36..100), None);
+        assert_eq!((from_column(b"\x1b[<0;40;5M", 36), from_column(b"x", 36)), (b"\x1b[<0;4;5M".to_vec(), b"x".to_vec()));
+        assert_eq!((place_from_column(b"\x1b[12;40R", 36), place_from_column(b"\x1bOR", 36)), (Some(b"\x1b[12;4R".to_vec()), None));
+        assert_eq!([0, 64, 65, 66, 68].map(|button| mouse(format!("\x1b[<{button};4;5M").as_bytes()).unwrap().wheel()), [None, Some(true), Some(false), None, Some(true)]);
+    }
+
+    #[test]
+    fn letters_stay_whole() {
+        let text = "aé你🙏\x1b[Aन".as_bytes();
+        let whole: Vec<String> = letters(text).into_iter().map(|part| String::from_utf8(part.into()).unwrap()).collect();
+        assert_eq!(whole, ["a", "é", "你", "🙏", "\x1b[A", "न"]);
     }
 
     #[test]

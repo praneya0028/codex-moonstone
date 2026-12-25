@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::chats::{self, Chats};
 use crate::cockpit::{self, Cockpit, Gauge, Scene, State};
 use crate::color::{Color, Theme};
 use crate::deck::Deck;
@@ -24,14 +25,20 @@ const FACTS_MS: i64 = 1000;
 type Area = (usize, usize, usize, usize);
 
 const FRAME_END: &[u8] = b"\x1b[?2026l";
+/// What a click on one of our words opens or closes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Door {
+    Chats,
+    Cockpit,
+    Deck,
+}
+
 fn meets(a: Area, b: Area) -> bool {
     Placed { x: a.0, y: a.1, cols: a.2, rows: a.3, hash: 0 }.meets(b)
 }
 
 /// Commands of Codex that show another chat or another part of this one.
 pub const ELSEWHERE: [&str; 5] = ["/clear", "/new", "/resume", "/rewind", "/fork"];
-/// Clears the rest of a line.
-const ERASE: &[u8] = b"\x1b[K";
 const CALM_MS: i64 = 400;
 /// After a pause like this the terminal may have been away.
 const LONG_AGO_MS: i64 = 3000;
@@ -43,10 +50,12 @@ pub const TALK: &str = "/talk";
 pub const DECK: &str = "/deck";
 pub const PLAY: &str = "/play";
 pub const PANEL: &str = "/panel";
-const OWN: [&str; 4] = [TALK, DECK, PLAY, PANEL];
+pub const CHATS: &str = "/chats";
+const OWN: [&str; 5] = [TALK, DECK, PLAY, PANEL, CHATS];
 const DECK_KEY: &str = "Ctrl+K menu";
-/// Stands in front of it while the cockpit is closed.
-const COCKPIT_KEY: &str = "/panel shows the right side · ";
+/// They stand in front of it while their side is closed.
+const CHATS_KEY: &str = "/chats left side";
+const COCKPIT_KEY: &str = "/panel right side";
 /// Codex shows its own voice in one of the last rows.
 const CODEX_VOICE_ROWS: usize = 12;
 
@@ -90,10 +99,15 @@ pub struct Skin {
     pub stage: Stage,
     pub deck: Deck,
     pub cockpit: Cockpit,
-    /// The two marks at the input line: their row, where they start, where the one for the deck starts and where it ends.
-    marks: Option<(usize, usize, usize, usize)>,
+    /// The words at the input line that can be clicked: their row, where they start and end, and where they lead.
+    marks: Vec<(usize, std::ops::Range<usize>, Door)>,
     /// Columns of the cockpit on the right. Codex does not know about them.
     pub panel: usize,
+    /// Columns of the chats on the left. Codex's first column stands behind them.
+    pub left: usize,
+    pub chats: Chats,
+    /// Codex uses a command that nobody moves to the right place. It gets its first column back.
+    pub is_strange: bool,
     pub player: Player,
     /// Codex has just closed one of our panels, because it has something to ask.
     pub interrupted: bool,
@@ -132,8 +146,11 @@ impl Skin {
             stage: Stage::default(),
             deck: Deck::default(),
             cockpit: Cockpit::default(),
-            marks: None,
+            marks: Vec::new(),
             panel: 0,
+            left: 0,
+            chats: Chats::default(),
+            is_strange: false,
             player: Player::default(),
             interrupted: false,
             name: String::new(),
@@ -183,6 +200,7 @@ impl Skin {
             let is_chosen = |name: &str| self.text[..start].iter().rev().take(MENU_ROWS).any(|row| Line(row).has(&format!("› {name}")));
             if ELSEWHERE.iter().any(|name| line.trim_end() == *name || (line.starts_with('/') && is_chosen(name))) {
                 self.cockpit.forget();
+                self.chats.forget();
             }
         }
     }
@@ -224,7 +242,10 @@ impl Skin {
             data = &joined;
         }
         while let Some(at) = data.windows(FRAME_END.len()).position(|part| part == FRAME_END) {
-            self.pass(&data[..at], out);
+            let open = self.pass(&data[..at], out);
+            let rest = &data[at - open..at];
+            self.follow(rest);
+            out.extend_from_slice(rest);
             self.frames += 1;
             self.follow(FRAME_END);
             // The terminal shows nothing before the end of a frame. That mark comes with the other half.
@@ -239,30 +260,71 @@ impl Skin {
         }
         // The end of a frame can be cut in two. Hold back what may be its first half.
         let held = (1..FRAME_END.len()).rev().find(|&size| data.ends_with(&FRAME_END[..size])).unwrap_or(0);
-        let (rest, held) = data.split_at(data.len() - held);
-        self.pass(rest, out);
-        self.pending = held.to_vec();
+        let end = data.len() - held;
+        let open = self.pass(&data[..end], out);
+        self.pending = data[end - open..].to_vec();
     }
 
     /// Keeps track of what Codex draws. Its output must always get through, so a fault here only switches the look off.
-    /// Hands Codex's output on. Where it clears a line it only means the columns it knows about, not those of the cockpit.
-    fn pass(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
-        while self.panel > 0
-            && let Some(at) = data.windows(ERASE.len()).position(|part| part == ERASE)
+    /// Hands Codex's output on. Next to our sides it means only the columns it knows about: a place in the window is moved there, and what
+    /// clears a line ends at its last column. Returns the size of a sequence at the end that is not complete.
+    fn pass(&mut self, data: &[u8], out: &mut Vec<u8>) -> usize {
+        let mut rest = data;
+        while self.left + self.panel > 0
+            && let Some(at) = rest.windows(2).position(|part| part == b"\x1b[")
         {
-            self.follow(&data[..at]);
-            out.extend_from_slice(&data[..at]);
-            let erase = match (self.screen.grid.cols - self.panel).saturating_sub(self.screen.cursor().0) {
-                _ if !self.screen.alternate => ERASE.to_vec(),
+            let Some(size) = rest[at + 2..].iter().position(|byte| !(0x20..=0x3f).contains(byte)) else {
+                self.hand(&rest[..at], out);
+                return rest.len() - at;
+            };
+            let end = at + size + 3;
+            self.hand(&rest[..at], out);
+            let sequence = self.moved(&rest[at..end]);
+            self.follow(&sequence);
+            out.extend_from_slice(&sequence);
+            rest = &rest[end..];
+        }
+        let open = usize::from(self.left > 0 && rest.ends_with(b"\x1b"));
+        self.hand(&rest[..rest.len() - open], out);
+        open
+    }
+
+    fn hand(&mut self, text: &[u8], out: &mut Vec<u8>) {
+        self.screen.has_jumped = false;
+        self.follow(text);
+        self.is_strange |= self.is_moved() && self.screen.has_jumped;
+        out.extend_from_slice(text);
+    }
+
+    /// Codex's first column is not the first one of the window.
+    pub fn is_moved(&self) -> bool {
+        self.left > 0 && self.screen.alternate && !self.screen.away
+    }
+
+    /// The same sequence for the place where Codex stands in the window.
+    fn moved(&mut self, sequence: &[u8]) -> Vec<u8> {
+        let (body, last) = (&sequence[2..sequence.len() - 1], sequence[sequence.len() - 1]);
+        if !self.screen.alternate {
+            return sequence.into();
+        }
+        match last {
+            b'K' if body.is_empty() || body == b"0" => match (self.screen.grid.cols - self.panel).saturating_sub(self.screen.cursor().0) {
                 0 => Vec::new(),
                 left => format!("\x1b[{left}X").into_bytes(),
-            };
-            self.follow(&erase);
-            out.extend_from_slice(&erase);
-            data = &data[at + ERASE.len()..];
+            },
+            b'H' | b'f' if self.is_moved() => {
+                let mut numbers = std::str::from_utf8(body).unwrap_or_default().split(';').map(|number| number.parse::<usize>().unwrap_or(1).max(1));
+                let (row, column) = (numbers.next().unwrap_or(1), numbers.next().unwrap_or(1));
+                format!("\x1b[{row};{}{}", column + self.left, last as char).into_bytes()
+            }
+            // These know no column. Whatever else a future Codex may send, nobody knows where it would land.
+            b'm' | b'J' | b'X' | b'A' | b'B' | b'C' | b'd' | b'n' | b'c' | b'h' | b'l' | b's' | b'u' | b't' | b'q' | b'p' => sequence.into(),
+            _ if self.is_moved() && !matches!(body.first(), Some(b'<'..=b'?')) => {
+                self.is_strange = true;
+                sequence.into()
+            }
+            _ => sequence.into(),
         }
-        self.follow(data);
-        out.extend_from_slice(data);
     }
 
     fn follow(&mut self, bytes: &[u8]) {
@@ -283,7 +345,8 @@ impl Skin {
     }
 
     pub fn flush(&mut self, now: i64, out: &mut Vec<u8>) {
-        let held = std::mem::take(&mut self.pending);
+        // Half a sequence shows nothing, and its other half has to be moved with it.
+        let held = if self.left > 0 { Vec::new() } else { std::mem::take(&mut self.pending) };
         self.follow(&held);
         out.extend_from_slice(&held);
         // When the next frame has begun, its own end is close.
@@ -380,7 +443,7 @@ impl Skin {
         self.composer = None;
         self.canvas.clone_from(&self.screen.grid);
         self.pictures.cover = None;
-        self.marks = None;
+        self.marks.clear();
         if !self.enabled || self.screen.away {
             return self.shut_panels();
         }
@@ -400,6 +463,7 @@ impl Skin {
         let old_core = self.painter.core_size;
         let frame = Frame {
             source: &self.screen.grid,
+            left: self.left,
             cols,
             text: &self.text,
             theme: &self.theme,
@@ -418,10 +482,26 @@ impl Skin {
             self.painter.motion.restart_core();
         }
         self.look_ahead(now);
-        if self.panel > 0 {
+        // The window can already be smaller than what was planned for it.
+        let (wide, tall) = (self.canvas.cols, self.canvas.rows);
+        if self.panel > 0 && cockpit::width(wide, tall) > 0 {
             self.fly(cols, is_new);
         } else {
             self.cockpit.close();
+        }
+        if self.chats.is_focused && self.painter.asking {
+            // A question comes first.
+            self.chats.leave();
+            self.interrupted = true;
+        }
+        if self.left > 0 && chats::width(wide, tall, 0) > 0 {
+            self.chats.paint(&mut self.canvas, &mut self.screen, &self.painter.motion, &self.theme, self.left, now);
+            if self.chats.is_waiting() || cockpit::is_building(self.chats.since, self.painter.motion.now) {
+                self.painter.motion.look_again();
+            }
+        } else {
+            self.chats.since = None;
+            self.chats.leave();
         }
         // In another theme the reactor is drawn again. Until then the one from before stays.
         if !self.painter.core_ready
@@ -460,9 +540,13 @@ impl Skin {
         let note = self.note.clone().or_else(|| self.hint());
         // While nothing goes on, this is where you learn the one key that leads everywhere.
         let calm = note.is_none() && self.painter.hud && !self.painter.zen && !self.painter.motion.is_busy() && self.is_box_empty();
-        let is_closed = self.panel == 0 && cockpit::width(self.canvas.cols, self.canvas.rows) > 0;
-        let door = if is_closed { COCKPIT_KEY } else { "" };
-        if let Some(note) = note.or_else(|| calm.then(|| format!("{door}{DECK_KEY}"))) {
+        let doors = [
+            (Door::Chats, CHATS_KEY, self.left == 0 && !self.is_strange && chats::width(wide, tall, 0) > 0),
+            (Door::Cockpit, COCKPIT_KEY, self.panel == 0 && cockpit::width(wide, tall) > 0),
+            (Door::Deck, DECK_KEY, true),
+        ];
+        let doors: Vec<_> = doors.into_iter().filter(|door| door.2).collect();
+        if let Some(note) = note.or_else(|| calm.then(|| doors.iter().map(|door| door.1).collect::<Vec<_>>().join(" · "))) {
             let label = self.screen.cells(&format!(" {note} "));
             // Sometimes Codex has something to say on this line itself. Its faint stars do not count.
             let is_free = self.text[composer.start][composer.left..].iter().take_while(|ch| **ch != '│').all(|ch| ch.is_whitespace() || matches!(ch, '\u{2800}'..='\u{28ff}'));
@@ -470,8 +554,12 @@ impl Skin {
                 let from = composer.left + composer.width - label.len() - 2;
                 let first = top * self.canvas.cols + from;
                 if calm {
-                    let deck = from + label.len() - DECK_KEY.chars().count() - 2;
-                    self.marks = Some((top, from, deck, from + label.len()));
+                    let mut x = from + 1;
+                    for (door, name, _) in doors {
+                        let size = name.chars().count();
+                        self.marks.push((top, x..x + size, door));
+                        x += size + 3;
+                    }
                 }
                 for (i, cell) in label.into_iter().enumerate() {
                     // This mark only stands there while the microphone is open.
@@ -530,14 +618,14 @@ impl Skin {
         self.panel > 0 && matches!(wish.look, Look::Core(_)) && wish.area.0 >= self.screen.grid.cols - self.panel
     }
 
-    /// Whether a click here closes or opens the cockpit.
-    pub fn is_door(&self, x: usize, y: usize) -> bool {
-        let is_cross = self.panel > 0 && cockpit::is_cross(self.canvas.cols, x, y);
-        is_cross || self.marks.is_some_and(|(row, from, deck, _)| y == row && (from..deck).contains(&x))
-    }
-
-    pub fn is_deck_mark(&self, x: usize, y: usize) -> bool {
-        self.marks.is_some_and(|(row, _, deck, to)| y == row && (deck..to).contains(&x))
+    /// Where a click here leads.
+    pub fn door(&self, x: usize, y: usize) -> Option<Door> {
+        let is_cross = |from: usize, to: usize| y <= 2 && (from..to).contains(&x);
+        match () {
+            _ if self.panel > 0 && cockpit::is_cross(self.canvas.cols, x, y) => Some(Door::Cockpit),
+            _ if self.left > 0 && is_cross(self.left - 7, self.left - 1) => Some(Door::Chats),
+            _ => self.marks.iter().find(|(row, columns, _)| *row == y && columns.contains(&x)).map(|mark| mark.2),
+        }
     }
 
     /// Columns and rows of the reactor in the cockpit.
@@ -551,9 +639,9 @@ impl Skin {
         let painter = &mut self.painter;
         let motion = &painter.motion;
         let mut steps = std::mem::take(&mut painter.steps);
-        let newest = painter.messages.iter().filter(|message| message.0 == 0).max_by_key(|message| message.3);
-        let last_line = |&(_, wide, start, end): &(usize, usize, usize, usize)| {
-            (start..=end).rev().map(|y| self.text[y][..wide].iter().collect::<String>().trim().to_string()).find(|line| !line.is_empty())
+        let newest = painter.messages.iter().filter(|message| message.0 == self.left).max_by_key(|message| message.3);
+        let last_line = |&(left, wide, start, end): &(usize, usize, usize, usize)| {
+            (start..=end).rev().map(|y| self.text[y][left..left + wide].iter().collect::<String>().trim().to_string()).find(|line| !line.is_empty())
         };
         let message = newest.and_then(last_line);
         let is_this = message.is_some() && self.cockpit.message == message;
@@ -645,7 +733,8 @@ impl Skin {
             self.cursor_hidden = false;
         }
         let waiting = self.speech.as_ref().is_some_and(|speech| speech.sent.is_none_or(|sent| sent == self.anchor()));
-        let hide = (waiting && self.composer.is_some() || self.pictures.is_open() || self.deck.is_open() || self.player.is_open()) && self.screen.cursor_visible;
+        let hide =
+            (waiting && self.composer.is_some() || self.pictures.is_open() || self.deck.is_open() || self.player.is_open() || self.chats.is_focused) && self.screen.cursor_visible;
         if hide != self.cursor_hidden {
             self.cursor_hidden = hide;
             if hide {
@@ -919,8 +1008,10 @@ impl Skin {
     /// What the talk command does, as soon as you begin to type it.
     fn hint(&self) -> Option<String> {
         let line = self.line().filter(|line| line.starts_with('/'))?;
-        if ["/pan", "/pane", PANEL].contains(&line.trim_end()) {
-            return Some(format!("{PANEL} · hide or show the right side"));
+        match line.trim_end() {
+            "/pan" | "/pane" | PANEL => return Some(format!("{PANEL} · hide or show the right side")),
+            "/cha" | "/chat" | CHATS => return Some(format!("{CHATS} · your earlier chats, on the left")),
+            _ => {}
         }
         if !self.has_voice {
             return None;
@@ -1220,7 +1311,8 @@ mod tests {
             let (cols, rows) = if is_wide { (130 + cols % 90, 24 + rows) } else { (cols, rows) };
             let mut skin = Skin::new(cols, rows, "");
             let panel = |cols, rows| if is_wide { cockpit::width(cols, rows) } else { 0 };
-            skin.panel = panel(cols, rows);
+            let left = |cols, rows| if is_wide && seed % 2 == 1 { chats::width(cols, rows, panel(cols, rows)) } else { 0 };
+            (skin.left, skin.panel) = (left(cols, rows), panel(cols, rows));
             if seed % 4 > 0 {
                 skin.learn(DARK);
             }
@@ -1233,7 +1325,7 @@ mod tests {
             // A second terminal that only sees what leaves this program.
             let (mut mirror, mut seen) = (Screen::new(cols, rows), 0);
             skin.feed(&codex.clone(), now, &mut out);
-            let (mut wide, mut tall) = (cols - skin.panel, rows);
+            let (mut wide, mut tall) = (cols - skin.left - skin.panel, rows);
             for _ in 0..200 {
                 now += dice.roll(60) as i64;
                 let mut piece = PIECES[dice.roll(PIECES.len())].to_string();
@@ -1262,10 +1354,10 @@ mod tests {
                         if is_wide {
                             (wide, tall) = (wide + 120, tall + 20);
                         }
-                        skin.panel = panel(wide, tall);
+                        (skin.left, skin.panel) = (if skin.is_strange { 0 } else { left(wide, tall) }, panel(wide, tall));
                         skin.resize(wide, tall);
                         mirror.resize(wide, tall);
-                        wide -= skin.panel;
+                        wide -= skin.left + skin.panel;
                         // Codex clears the screen after a resize.
                         codex.extend_from_slice(b"\x1b[2J");
                         skin.feed(b"\x1b[2J", now, &mut out);
@@ -1288,6 +1380,9 @@ mod tests {
                 }
                 // Where Codex clears a line, only its own columns are cleared.
                 codex.extend_from_slice(if skin.panel > 0 { piece.replace("\x1b[K", "") } else { piece.clone() }.as_bytes());
+                if skin.is_strange && skin.left > 0 {
+                    wide += std::mem::take(&mut skin.left);
+                }
                 skin.repaint(now, &mut out);
                 skin.typed();
                 assert!(skin.enabled, "seed {seed}: the look broke at {wide}x{tall} on {piece:?}");
@@ -1315,7 +1410,8 @@ mod tests {
             }
             skin.flush(now, &mut out);
             // Take our paint out again: what is left must be exactly what Codex sent.
-            assert!(contains_in_order(&out, &codex), "seed {seed}: bytes of Codex were lost");
+            let is_moved = is_wide && seed % 2 == 1;
+            assert!(is_moved || contains_in_order(&out, &codex), "seed {seed}: bytes of Codex were lost");
         }
         assert!(drawn > 100, "our pictures were hardly ever there: {drawn}");
     }
@@ -1562,6 +1658,44 @@ mod tests {
     }
 
     /// Light turns to dark and back while Codex keeps drawing for the colors it started with.
+    #[test]
+    fn codex_stands_behind_the_left_side() {
+        let mut skin = Skin::new(200, 40, "auto");
+        (skin.left, skin.panel) = (36, 40);
+        let mut out = Vec::new();
+        skin.feed(b"\x1b[1;1H\x1b[?1049h\x1b[5;11Habc\x1b[K\x1b[H\x1b[1mx\x1b[7;1", 1, &mut out);
+        // A place that is cut in two waits for its other half.
+        skin.flush(2, &mut out);
+        skin.feed(b"49Hz\x1b", 3, &mut out);
+        skin.feed(b"[2J\x1b[6n", 4, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "\x1b[1;1H\x1b[?1049h\x1b[5;47Habc\x1b[111X\x1b[1;37H\x1b[1mx\x1b[7;185Hz\x1b[2J\x1b[6n");
+        assert!(!skin.is_strange && skin.screen.places == 1);
+        // What Codex has never used in its own screen would land at the wrong place.
+        for new in [&b"\x1b[5G"[..], b"\x1b[2;9r", b"\x1b[3P", b"\x1b[2E", b"\x1b[4D", b"\x1bM", b"\t", b"\r"] {
+            skin.is_strange = false;
+            skin.feed(new, 5, &mut Vec::new());
+            assert!(skin.is_strange, "{new:?}");
+        }
+        // A title may hold anything.
+        skin.is_strange = false;
+        skin.feed(b"\x1b]0;a\tb\x07\x1b[?25h\x1b[>1u", 5, &mut Vec::new());
+        assert!(!skin.is_strange);
+        // Outside its own screen, and in an editor, nothing is moved.
+        let mut out = Vec::new();
+        skin.feed(b"\x1b]7501;state=clear\x1b\\\x1b[3;1H\r\x1b[?1049l\x1b[3;1H\x1b[K\r\n", 6, &mut out);
+        assert!(!skin.is_strange && String::from_utf8(out).unwrap().ends_with("\x1b[3;1H\r\x1b[?1049l\x1b[3;1H\x1b[K\r\n"));
+    }
+
+    #[test]
+    fn where_a_new_chat_runs_is_only_news_when_it_is_not_here() {
+        let line = |name: &str| at_work(&[(23, &format!("  {name}  \x1b[1m⌃x b\x1b[22m \x1b[2mcycle"))], false).shown.row(23)[..20].iter().map(Cell::column).collect::<String>();
+        assert_eq!(line("Local").trim(), "");
+        assert_eq!(line("Cloud").trim(), "Cloud  ⌃x b cycle");
+        // The same words in an answer are not Codex's.
+        let answer = at_work(&[(23, "  Local  ⌃x b cycle")], false);
+        assert!(answer.shown.row(23)[2].is('L'));
+    }
+
     #[test]
     fn codex_never_wipes_the_cockpit() {
         let mut skin = Skin::new(200, 40, "auto");

@@ -121,7 +121,7 @@ pub struct Painter {
     inline_code: Option<Color>,
     model: Option<String>,
     composer: Option<Composer>,
-    asking: bool,
+    pub asking: bool,
     /// The messages you sent that are on the screen: left, width, first and last row.
     pub messages: Vec<(usize, usize, usize, usize)>,
     /// A menu or a question is open.
@@ -136,6 +136,8 @@ pub struct Painter {
     pub steps: Vec<Step>,
     /// The reactor has a place in the cockpit.
     pub has_cockpit: bool,
+    /// Where the chats start that work, or worked last.
+    works: Vec<usize>,
     /// The header of Codex is on the screen, so nothing has scrolled away yet.
     pub has_header: bool,
     /// The start of the last line of an answer that is still being written.
@@ -145,7 +147,8 @@ pub struct Painter {
 /// Everything one frame needs.
 pub struct Frame<'a> {
     pub source: &'a Grid,
-    /// The columns Codex knows about. What is right of them is ours.
+    /// Where the columns that Codex knows about start and end. What is next to them is ours.
+    pub left: usize,
     pub cols: usize,
     pub text: &'a [Vec<char>],
     pub theme: &'a Theme,
@@ -221,11 +224,11 @@ impl Frame<'_> {
         let middle = &self.text[rows / 2];
         let is_cut = |x: usize| middle[x] == '│' && self.text[rows - 1][x] == '│' && self.text.iter().filter(|line| line[x] == '│').count() as f64 >= rows as f64 * 0.8;
         let mut panes = Vec::new();
-        let mut from = 0;
-        for cut in (0..cols).filter(|&x| is_cut(x)).chain([cols]) {
+        let mut from = self.left;
+        for cut in (self.left..cols).filter(|&x| is_cut(x)).chain([cols]) {
             let empty = |x: usize| (0..rows).all(|y| self.text[y][x] == ' ' && self.source.cells[y * self.source.cols + x].bg.is_none());
             // Some parts keep an empty column next to the line.
-            if from > 0 && cut > from + MIN_PANE && empty(from) {
+            if from > self.left && cut > from + MIN_PANE && empty(from) {
                 from += 1;
             }
             if cut >= from + MIN_PANE {
@@ -375,11 +378,12 @@ impl Painter {
         self.has_header = false;
         self.in_core = false;
         self.question.clear();
-        let mut working = false;
         let panes = frame.panes();
         self.is_split = panes.len() > 1;
-        for pane in panes {
-            working |= self.pane(frame, out, pane);
+        let works: Vec<usize> = panes.into_iter().filter(|&pane| self.pane(frame, out, pane)).map(|pane| pane.left).collect();
+        let mut working = !works.is_empty();
+        if working {
+            self.works = works;
         }
         // Its working line goes when the answer starts to arrive. The turn is over when the title says so too.
         working |= frame.running && self.motion.is_busy();
@@ -406,13 +410,16 @@ impl Painter {
         let view = if composer.is_some() { None } else { self.find_view(frame, pane) };
         let end = composer.map(|block| block.start).or(view.map(|view| view.0)).unwrap_or(rows);
         selections(frame, out, pane);
-        if pane.left > 0 {
+        if pane.left > frame.left {
             tab(frame, out, pane);
         }
         let messages: Vec<&Block> = blocks.iter().filter(|block| Some(**block) != composer && (Some(block.bg) == self.message || frame.theme.is_sent(block.bg))).collect();
         for (i, block) in messages.iter().enumerate() {
             self.messages.push((pane.left, block.width, block.start, block.end));
             sent(frame, out, pane, block, if i + 1 == messages.len() { self.motion.sent() } else { 1.0 });
+        }
+        if let Some(block) = composer {
+            here(frame, out, pane, block.start);
         }
         let menu = composer.and_then(|block| menu(frame, pane, block.start));
         let end = menu.unwrap_or(end);
@@ -509,7 +516,7 @@ impl Painter {
                 _ if working.is_some_and(|(y, _)| y == row) => self.working(frame, out, pane, row, working.unwrap().1),
                 '•' | '◦' => {
                     let step = self.bullet(frame, out, pane, row);
-                    if let Some((how, change)) = step.filter(|_| pane.left == 0 && row > newest) {
+                    if let Some((how, change)) = step.filter(|_| pane.left == frame.left && row > newest) {
                         self.steps.push(Step { how, words: words(frame, out, pane, row, INPUT_COLUMN), change });
                     }
                 }
@@ -534,7 +541,7 @@ impl Painter {
                 }),
                 _ if self.finished(frame, out, pane, row) => {}
                 _ if let Some((how, from)) = self.group(frame, out, pane, row, working.is_some()) => {
-                    if pane.left == 0 && row > newest {
+                    if pane.left == frame.left && row > newest {
                         let mut words = words(frame, out, pane, row, from);
                         let verb = words.iter().position(|cell| cell.is(' ')).unwrap_or(words.len());
                         for (i, cell) in words.iter_mut().enumerate() {
@@ -705,7 +712,7 @@ impl Painter {
                     let free = |y: usize| [0, 1].iter().all(|&x| frame.cell(pane, x, y).is(' ') && out.cells[frame.at(pane, x, y)].is(' ') && !frame.cell(pane, x, y).has(LOCKED));
                     if (first + 1..y).all(free) {
                         for row in first + 1..y {
-                            let light = if row > newest { self.motion.flow(row) } else { 0.0 };
+                            let light = if row > newest && self.is_at_work(pane) { self.motion.flow(row) } else { 0.0 };
                             let cell = &mut out.cells[frame.at(pane, 0, row)];
                             cell.set('│');
                             cell.fg = quiet.mix(frame.theme.glow(row as f64 / 40.0), light);
@@ -724,7 +731,7 @@ impl Painter {
         let sent = self.messages.iter().filter(|message| message.0 == pane.left).map(|message| message.3).max().unwrap_or(0);
         let Some(y) = working.or(self.answer.filter(|&y| y >= sent)) else { return };
         // It is where you are: with a side chat open, in the one you write in.
-        let is_here = pane.width == frame.cols || !frame.cursor.visible || (pane.left..pane.left + pane.width).contains(&frame.cursor.x);
+        let is_here = pane.width == frame.cols - frame.left || !frame.cursor.visible || (pane.left..pane.left + pane.width).contains(&frame.cursor.x);
         let is_one = is_here && !self.wishes.iter().any(|wish| matches!(wish.look, Look::Face(_)));
         let is_free = frame.cell(pane, 1, y).is(' ') && !frame.cells(pane, y, 0, FACE).iter().any(|cell| cell.has(LOCKED));
         if self.pictures && is_one && is_free {
@@ -1004,17 +1011,23 @@ impl Painter {
         is_free(block.start - 1).then_some((pane.left + x, block.start - rows, cols, rows))
     }
 
+    /// All light that tells of work belongs to the chat that works.
+    fn is_at_work(&self, pane: Pane) -> bool {
+        self.works.is_empty() || self.works.contains(&pane.left)
+    }
+
     fn input(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, block: &Block, menu: bool) {
         let palette = &frame.theme.palette;
         let row = frame.mark(pane, block).unwrap_or(block.start + 1);
         let first = frame.cell(pane, 0, row);
         let color = if first.is('!') { palette.shell } else { palette.rule };
-        let pulse = if menu { None } else { self.pulse_place(frame, out, pane, block) };
+        let pulse = if menu || (self.motion.is_going() && !self.is_at_work(pane)) { None } else { self.pulse_place(frame, out, pane, block) };
         if let (Some(area), Some((level, step))) = (pulse, self.motion.pulse()) {
             self.wishes.push(Wish { look: Look::Pulse(level, step), area });
         }
         for x in 0..block.width {
-            out.cells[frame.at(pane, x, block.start)] = self.motion.rule(frame.theme, x, block.width, color);
+            let quiet = Cell::of('─').fg(self.motion.near_cursor(frame.theme, x as f64, color));
+            out.cells[frame.at(pane, x, block.start)] = if self.is_at_work(pane) { self.motion.rule(frame.theme, x, block.width, color) } else { quiet };
             out.cells[frame.at(pane, x, block.end)] = Cell::of('─').fg(self.motion.near_cursor(frame.theme, x as f64, color));
             for y in block.start + 1..block.end {
                 let cell = &mut out.cells[frame.at(pane, x, y)];
@@ -1263,6 +1276,18 @@ fn selections(frame: &Frame, out: &mut Grid, pane: Pane) {
 }
 
 /// A message you sent: one soft bar instead of a tall box.
+/// `  Local  ⌃x b cycle`: with Codex Cloud connected, a new chat says that it runs on this computer. That is what everybody expects.
+fn here(frame: &Frame, out: &mut Grid, pane: Pane, end: usize) {
+    for y in end.saturating_sub(2)..end {
+        let line = frame.row(pane, y);
+        let size = line.trimmed().chars().count() + 2;
+        if line.starts("  Local  ") && line.trimmed().ends_with(" cycle") && size < 30 && frame.is_dim(pane, y, size - 5, size) {
+            let from = frame.at(pane, 0, y);
+            out.cells[from..from + size].fill(Cell::default());
+        }
+    }
+}
+
 /// What stands in this row from this column on, in our colors.
 fn words(frame: &Frame, out: &Grid, pane: Pane, y: usize, from: usize) -> Vec<Cell> {
     let at = frame.at(pane, from, y);

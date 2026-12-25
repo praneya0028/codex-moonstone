@@ -127,3 +127,16 @@ impl Grid {
         &self.cells[y * self.cols..(y + 1) * self.cols]
     }
 }
+/// As much of a line as there is room for, with dots where it was cut.
+pub fn cut(cells: &[Cell], room: usize, dots: Cell) -> Vec<Cell> {
+    if cells.len() <= room {
+        return cells.to_vec();
+    }
+    let mut line = cells[..room.saturating_sub(1)].to_vec();
+    // A wide character is never cut in two.
+    if cells[line.len()].width == 0 {
+        line.pop();
+    }
+    line.push(dots.with('…'));
+    line
+}

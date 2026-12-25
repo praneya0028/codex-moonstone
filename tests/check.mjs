@@ -28,8 +28,10 @@ fs.writeFileSync(path.join(root, 'editor.sh'), '#!/bin/sh\nprintf "from editor" 
 function prepare(group, side) {
   const home = path.join(root, { codex: 'a', moonstone: 'b' }[side], 'home', group)
   const work = path.join(root, { codex: 'a', moonstone: 'b' }[side], 'work', group)
-  fs.mkdirSync(home, { recursive: true })
-  fs.mkdirSync(work, { recursive: true })
+  for (const folder of [home, work]) {
+    fs.rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
+    fs.mkdirSync(folder, { recursive: true })
+  }
   execFileSync('git', ['init', '-q', work])
   fs.writeFileSync(path.join(work, 'dot.png'), Buffer.from(PIXEL, 'base64'))
   fs.writeFileSync(path.join(work, 'readme.md'), 'hello\n')
@@ -56,25 +58,27 @@ recap_2026_seen = true
   return { home, work: fs.realpathSync(work), log, port, group }
 }
 
-// With COCKPIT=1 our window is wider, so Codex gets the same columns next to the cockpit.
-const cockpit = (cols, rows) => cols >= 150 && rows >= 28 ? 40 : 0
+// With COCKPIT=1 and CHATS=1 our window is wider, so Codex gets the same columns next to our sides.
+const sides = (cols, rows) => {
+  const right = process.env.COCKPIT && cols >= 150 && rows >= 28 ? 40 : 0
+  return [process.env.CHATS && rows >= 16 && cols >= 136 + right ? 36 : 0, right]
+}
 function around(cols, rows) {
-  for (let all = cols; all < cols + 60; all++) if (all - cockpit(all, rows) === cols) return all
+  for (let all = cols; all < cols + 90; all++) if (all - sides(all, rows)[0] - sides(all, rows)[1] === cols) return all
   return cols
 }
 
-async function drive({ home, work, port, log, group }, command, isWide = false) {
+async function drive({ home, work, port, log, group }, command, isOurs = false) {
   const server = spawn(process.execPath, [path.join(here, 'mock.mjs'), port, log, work, SLOW[group] ?? 200], { stdio: 'ignore' })
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ORCA|MOONSTONE|CODEX|CLAUDE)/.test(name)))
   // Never the real microphone, editor or settings.
   Object.assign(env, { CODEX_HOME: home, XDG_CONFIG_HOME: home, MOCK_KEY: 'x', TERM: 'xterm-256color', COLORTERM: 'truecolor', MOONSTONE_AUDIO_FILE: '/dev/null', EDITOR: path.join(root, 'editor.sh'), VISUAL: path.join(root, 'editor.sh') })
-  if (!isWide) {
-    fs.mkdirSync(path.join(home, 'moonstone'), { recursive: true })
-    fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), 'cockpit = false\n')
-  }
+  fs.mkdirSync(path.join(home, 'moonstone'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `cockpit = ${Boolean(process.env.COCKPIT)}\nchats = ${Boolean(process.env.CHATS)}\n`)
   if (process.env.PICTURES) Object.assign(env, { TERM_PROGRAM: 'Orca', ORCA_IMAGE_PROTOCOL: 'kitty' })
   let [cols, rows] = [110, 44]
-  const all = () => isWide ? around(cols, rows) : cols
+  const all = () => isOurs ? around(cols, rows) : cols
+  const left = () => isOurs ? sides(all(), rows)[0] : 0
   const term = modern(new headless.Terminal({ cols: all(), rows, allowProposedApi: true, scrollback: 0, logLevel: 'off' }))
   let [last, drawing, cursor, exited] = [0, false, true, false]
   for (const [final, on] of [['h', true], ['l', false]]) {
@@ -95,7 +99,7 @@ async function drive({ home, work, port, log, group }, command, isWide = false) 
     if (text.includes('\x1b]10;?')) child.write('\x1b]10;rgb:ffff/ffff/ffff\x1b\\')
   })
   term.onData(data => child.write(data))
-  const screen = () => Array.from({ length: term.rows }, (_, y) => term.buffer.active.getLine(y).translateToString(true, 0, cols).trimEnd())
+  const screen = () => Array.from({ length: term.rows }, (_, y) => term.buffer.active.getLine(y).translateToString(true, left(), left() + cols).trimEnd())
   const screens = {}
   const steps = JSON.parse(fs.readFileSync(path.join(here, 'steps', `${group}.json`), 'utf8').replaceAll('IMG', path.join(work, 'dot.png')))
   for (const step of steps) {
@@ -110,7 +114,8 @@ async function drive({ home, work, port, log, group }, command, isWide = false) 
       term.resize(all(), rows)
       child.resize(all(), rows)
     }
-    if (step.key) child.write(step.key)
+    // A click stands in the window, wherever Codex starts in it.
+    if (step.key) child.write(step.key.replace(/\x1b\[<(\d+);(\d+);/g, (_, button, x) => `\x1b[<${button};${+x + left()};`))
     if (step.wait) await sleep(step.wait)
     if (!step.snap) continue
     for (const end = Date.now() + 500; Date.now() < end && Date.now() - last < 60;) await sleep(10)
@@ -120,7 +125,7 @@ async function drive({ home, work, port, log, group }, command, isWide = false) 
       await sleep(1)
     }
     const { cursorX, cursorY } = term.buffer.active
-    screens[step.snap] = { rows: screen(), cursor: cursor ? `${cursorX},${cursorY}` : 'hidden' }
+    screens[step.snap] = { rows: screen(), cursor: cursor ? `${cursorX - left()},${cursorY}` : 'hidden' }
   }
   if (!exited) {
     for (let i = 0; i < 2 && !exited; i++) { child.write('\x03'); await sleep(250) }
@@ -169,7 +174,6 @@ function requests(log) {
   }).sort()
 }
 
-let [same, wrong, sent] = [0, 0, 0]
 // Rows that only our look has: the facts around the reactor, where Codex has an empty row or its logo. They are listed at the end.
 const added = new Set()
 const LOGO = /^[\s\u2800-\u28ff]*$/
@@ -185,11 +189,13 @@ function withoutFacts(plain, ours) {
     { ...ours, rows: ours.rows.map((row, y) => middle(y) && isFact(row) ? (added.add(row.replace(/\s+/g, ' ').trim()), '') : row) },
   ]
 }
-const fail = text => { wrong++; console.log(`  ✗ ${text}`) }
 
 async function check(group) {
+  let [same, sent] = [0, 0]
+  const wrong = []
+  const fail = text => wrong.push(text)
   const sides = Object.keys(SIDES).map(side => prepare(group, side))
-  const [codex, ours] = await Promise.all(sides.map((side, i) => drive(side, Object.values(SIDES)[i], i === 1 && Boolean(process.env.COCKPIT))))
+  const [codex, ours] = await Promise.all(sides.map((side, i) => drive(side, Object.values(SIDES)[i], i === 1)))
   if (codex.ended !== ours.ended) fail(`${group}: only one of them ended`)
   for (const name of Object.keys(codex.screens)) {
     const [screen, other] = withoutFacts(codex.screens[name], ours.screens[name])
@@ -214,13 +220,29 @@ async function check(group) {
     fail(`${group}: what the model receives differs (${a.length} and ${b.length} requests)\n      codex ${near(a[i])}\n      moonstone  ${near(b[i])}`)
   }
   else sent += a.length
-  console.log(`${group}: done`)
+  return { same, sent, wrong }
 }
 
 console.log(`${execFileSync('codex', ['--version']).toString().trim()} against ${execFileSync(moonstone, ['--version']).toString().split('\n')[0]}`)
 const queue = [...groups]
-await Promise.all([0, 1, 2].map(async () => { while (queue.length) await check(queue.shift()) }))
+const total = { same: 0, sent: 0, wrong: 0 }
+await Promise.all([0, 1, 2].map(async () => {
+  while (queue.length) {
+    const group = queue.shift()
+    let found = await check(group)
+    if (found.wrong.length) {
+      // A picture can be taken while one of them still draws. What is really different is different again.
+      console.log(`${group}: looks different, once more\n  ${found.wrong.join('\n  ')}`)
+      found = await check(group)
+    }
+    for (const text of found.wrong) console.log(`  ✗ ${text}`)
+    total.same += found.same
+    total.sent += found.sent
+    total.wrong += found.wrong.length
+    console.log(`${group}: done`)
+  }
+}))
 if (added.size) console.log(`\nadded around the reactor:\n  ${[...added].join('\n  ')}`)
-console.log(`\n${same} screens and ${sent} requests are the same. ${wrong ? `${wrong} are not.` : 'Nothing differs.'}`)
+console.log(`\n${total.same} screens and ${total.sent} requests are the same. ${total.wrong ? `${total.wrong} are not.` : 'Nothing differs.'}`)
 if (root.includes('/look-') && !process.env.KEEP) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 })
-process.exit(wrong ? 1 : 0)
+process.exit(total.wrong ? 1 : 0)

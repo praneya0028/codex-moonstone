@@ -7,18 +7,23 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::answers::Answers;
 use crate::avatar::Avatar;
+use crate::chats::{self, Go};
 use crate::cockpit;
 use crate::config::{self, Config};
 use crate::deck::{Act, Page};
 use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
-use crate::skin::{ELSEWHERE, PANEL, PLAY, Skin, TALK};
+use crate::skin::{CHATS, Door, ELSEWHERE, PANEL, PLAY, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
 use crate::voice::{Room, Voice};
 use crate::{keys, launch, paste, player};
 
+/// The terminal answers at once, or not at all.
+const ANSWER_MS: i64 = 900;
+const SETTLE_MS: i64 = 60;
+const IDLE_MS: i64 = 60_000;
 const FRAME_MS: i64 = 33;
 /// Codex hands the screen back right after Ctrl+Z. Later than this it leaves for another reason.
 const SUSPEND_MS: i64 = 500;
@@ -95,10 +100,11 @@ struct App {
     config: Config,
     helper: Option<PathBuf>,
     /// A command from the deck that Codex has in its box soon, and until when to wait for that.
-    command: Option<(&'static str, i64)>,
+    command: Option<(String, i64)>,
     rests_until: i64,
     /// The videos you saw last.
     seen: Vec<PathBuf>,
+    probe: Probe,
 }
 
 /// Runs Codex under the look and returns its exit code.
@@ -107,12 +113,12 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     let size = pty::size();
     let signals = pty::signals()?;
     let is_inline = args.iter().any(|arg| arg == "--no-alt-screen");
-    let panel = if look && !is_inline { panel(config, size) } else { 0 };
-    let child = pty::spawn(program, args, narrow(size, panel))?;
+    let (left, panel) = if look && !is_inline { sides(config, size) } else { (0, 0) };
+    let child = pty::spawn(program, args, narrow(size, left + panel))?;
     let raw = Raw::new()?;
     let mut skin = Skin::new(size.ws_col as usize, size.ws_row as usize, &config.theme);
     skin.enabled = look;
-    skin.panel = panel;
+    (skin.left, skin.panel) = (left, panel);
     skin.pictures.cell = cell_size(size);
     skin.painter.motion.still = !config.is_on("motion");
     skin.painter.zen = config.is_on("zen");
@@ -121,6 +127,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.painter.pictures = look && stage::is_supported();
     skin.painter.hud = config.is_on("hud");
     skin.folder = launch::folder(args);
+    skin.chats.folder = skin.folder.to_string_lossy().into();
     skin.has_voice = config.is_on("voice") && helper.is_some();
     (skin.name, skin.you) = (config.name.clone(), config.you.clone());
     (skin.deck.theme, skin.deck.avatar, skin.deck.on) = (config.theme.clone(), config.avatar.clone(), config.switches());
@@ -159,6 +166,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         command: None,
         rests_until: 0,
         seen: Vec::new(),
+        probe: Probe::default(),
     };
     // Whatever fails in our own code, the session goes on. From then on it is Codex and nothing else.
     let code = loop {
@@ -176,12 +184,35 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     Ok(code)
 }
 
+/// Whether the terminal still shows what we think.
+#[derive(Default)]
+struct Probe {
+    asked_at: i64,
+    sent_at: i64,
+    /// Where the cursor was then.
+    place: (usize, usize),
+    is_doubted: bool,
+    is_idle: bool,
+    /// A terminal that never answers is not asked any more.
+    silent: usize,
+}
+
+impl Probe {
+    fn due(&self) -> Option<i64> {
+        (self.silent < 3).then_some(self.asked_at + if self.is_idle { 1000 } else { 250 })
+    }
+}
+
 impl App {
     fn run(&mut self, signals: i32) -> i32 {
         let mut buffer = vec![0; 1 << 16];
         loop {
             let time = now();
-            let due = [self.hold_until, self.frame_at, self.suspend_at, self.recall.due, self.esc_until, self.answers.due, self.voice.due(time)].into_iter().flatten().min();
+            let due =
+                [self.hold_until, self.frame_at, self.suspend_at, self.recall.due, self.esc_until, self.answers.due, self.voice.due(time), self.probe_due(), self.chats_due()]
+                    .into_iter()
+                    .flatten()
+                    .min();
             let voice = self.voice.output();
             let mut fds = vec![(0, false), (self.child.master, !self.input.is_empty()), (signals, false)];
             fds.extend(voice.map(|fd| (fd, false)));
@@ -266,13 +297,16 @@ impl App {
         let time = now();
         let (rest, answers) = self.answers.split(input, self.skin.screen.asked > 0, time);
         for answer in answers {
-            if self.skin.color(&answer) {
+            if let Some(place) = answer.strip_prefix(b"\x1b[?") {
+                self.probed(place, time);
+            } else if self.skin.color(&answer) {
                 self.input.extend_from_slice(&answer);
             } else {
                 self.answers.expected = self.answers.expected.saturating_sub(1);
                 self.repaint(time);
             }
         }
+        let rest = self.places(rest);
         if !rest.is_empty() {
             self.typed(&rest, time);
         }
@@ -296,6 +330,7 @@ impl App {
             self.clears = false;
         }
         let mut key = key;
+        let own;
         let (rest, changed);
         if !self.pasting {
             for part in keys::parts(key) {
@@ -314,13 +349,24 @@ impl App {
             if self.is_for_deck(key, time) {
                 return self.repaint(time);
             }
+            if let Some(left) = self.for_chats(key, time) {
+                self.repaint(time);
+                if left.is_empty() {
+                    return;
+                }
+                own = left;
+                key = &own;
+            }
             // What happens in the cockpit is not for Codex.
             let cols = self.skin.screen.grid.cols - self.skin.panel;
             let all = [&self.tail[..], key].concat();
             let has = |what: &[u8]| find(&all, what).is_some();
-            let is_mouse = self.skin.panel > 0 && !self.skin.pictures.is_open() && has(b"\x1b[<") && !has(paste::START);
-            let inside = if is_mouse { keys::parts(key).into_iter().filter_map(|part| keys::within(part, cols)).flatten().collect() } else { key.to_vec() };
-            (rest, changed) = self.skin.pictures.handle(&inside, time);
+            let left = self.skin.left;
+            let is_mouse = left + self.skin.panel > 0 && !self.skin.pictures.is_open() && has(b"\x1b[<") && !has(paste::START);
+            let inside = if is_mouse { keys::parts(key).into_iter().filter_map(|part| keys::within(part, left..cols)).flatten().collect() } else { key.to_vec() };
+            let (kept, is_new) = self.skin.pictures.handle(&inside, time);
+            // Codex counts from its own first column.
+            (rest, changed) = if is_mouse { (keys::parts(&kept).into_iter().flat_map(|part| keys::from_column(part, left)).collect(), is_new) } else { (kept, is_new) };
             if changed {
                 self.repaint(time);
             }
@@ -361,8 +407,8 @@ impl App {
             if command == TALK {
                 return self.talk(time);
             }
-            if command == PANEL {
-                return self.turn_cockpit(time);
+            if command == PANEL || command == CHATS {
+                return self.turn(if command == PANEL { Door::Cockpit } else { Door::Chats }, time);
             }
             self.open_deck(if command == PLAY { Page::Videos } else { Page::Main }, time);
             return self.repaint(time);
@@ -416,11 +462,12 @@ impl App {
             let mut clicks = parts.iter().filter_map(|part| keys::mouse(part)).filter(|mouse| mouse.is_left_down()).map(|mouse| (mouse.x, mouse.y));
             let click = clicks.next().filter(|_| !self.skin.pictures.is_open());
             let is_there = self.skin.screen.alternate && !self.skin.screen.away;
-            if is_there && (keys::is_cockpit(key) || click.is_some_and(|(x, y)| self.skin.is_door(x, y))) {
-                self.turn_cockpit(time);
+            let door = click.and_then(|(x, y)| self.skin.door(x, y)).or(keys::is_cockpit(key).then_some(Door::Cockpit));
+            if let Some(door) = door.filter(|door| is_there && *door != Door::Deck) {
+                self.turn(door, time);
                 return true;
             }
-            let is_asked = keys::is_deck(key) || click.is_some_and(|(x, y)| self.skin.stage.is_at(x, y) || self.skin.is_deck_mark(x, y));
+            let is_asked = keys::is_deck(key) || door == Some(Door::Deck) || click.is_some_and(|(x, y)| self.skin.stage.is_at(x, y));
             let is_wanted = self.skin.is_deck_free() && !self.skin.pictures.is_open() && is_asked;
             if is_wanted {
                 self.open_deck(Page::Main, time);
@@ -472,14 +519,14 @@ impl App {
     fn act(&mut self, act: Act, time: i64) {
         match act {
             Act::Side if self.skin.painter.is_split => self.input.extend_from_slice(SWITCH_SIDE),
-            Act::Side => self.order("/side", time),
+            Act::Side => self.order("/side".into(), time),
             // While Codex works, Esc would stop it.
             Act::Rewind if self.at_work => self.voice.note("you can go back when Codex is done", time),
             Act::Rewind => {
                 self.skin.cockpit.forget();
                 self.input.extend_from_slice(GO_BACK);
             }
-            Act::Command(command) => self.order(command, time),
+            Act::Command(command) => self.order(command.into(), time),
             Act::Talk if self.voice.is_live() => {
                 self.voice.leave(&mut self.skin);
                 self.voice.note("Live talk is off", time);
@@ -495,17 +542,19 @@ impl App {
             }
             Act::Flip(name) => self.flip(name, time),
             Act::Play(file) => self.play(vec![file], time),
-            Act::Panel => self.turn_cockpit(time),
+            Act::Panel => self.turn(Door::Cockpit, time),
+            Act::Chats if self.skin.left > 0 => self.skin.chats.focus(),
+            Act::Chats => self.turn(Door::Chats, time),
             Act::Page(_) => {}
         }
     }
 
     /// Types a command. Its Enter follows when Codex has it in the box.
-    fn order(&mut self, command: &'static str, time: i64) {
-        if ELSEWHERE.contains(&command) {
+    fn order(&mut self, command: String, time: i64) {
+        if ELSEWHERE.iter().any(|name| command.starts_with(name)) {
             self.skin.cockpit.forget();
         }
-        keys::paste(command, &mut self.input);
+        keys::paste(&command, &mut self.input);
         self.command = Some((command, time + COMMAND_MS));
     }
 
@@ -518,13 +567,89 @@ impl App {
         self.skin.stage.cast(avatar.name);
     }
 
-    /// The next tab starts the way you leave it.
-    fn turn_cockpit(&mut self, time: i64) {
+    /// Opens or closes a side. The next tab starts the way you leave it.
+    fn turn(&mut self, door: Door, time: i64) {
         let size = pty::size();
-        if cockpit::width(size.ws_col as usize, size.ws_row as usize) == 0 || self.config.is_on("zen") {
-            return self.voice.note("the right side needs a wider window: 150 columns and 28 rows", time);
+        let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
+        let (name, other, is_shown, room) = match door {
+            Door::Chats => ("chats", "cockpit", self.skin.left > 0, chats::width(cols, rows, 0)),
+            _ => ("cockpit", "chats", self.skin.panel > 0, cockpit::width(cols, rows)),
+        };
+        if !is_shown && (room == 0 || self.config.is_on("zen") || self.skin.is_strange && door == Door::Chats) {
+            return self.voice.note(
+                match door {
+                    Door::Chats if self.skin.is_strange => "the left side needs a newer Moonstone for this Codex. /resume shows your chats",
+                    Door::Chats => "this side needs a wider window: 136 columns and 16 rows",
+                    _ => "this side needs a wider window: 150 columns and 28 rows",
+                },
+                time,
+            );
         }
-        self.flip("cockpit", time);
+        // Where both do not fit, the one you ask for wins.
+        if !is_shown && self.config.is_on(other) && chats::width(cols, rows, cockpit::width(cols, rows)) == 0 {
+            self.flip(other, time);
+        }
+        if self.config.is_on(name) == is_shown {
+            self.flip(name, time);
+        }
+        if door == Door::Chats && !is_shown {
+            self.skin.chats.focus();
+        }
+    }
+
+    /// What you do on the left side. Returns what was not meant for it, or nothing when none of it was.
+    fn for_chats(&mut self, key: &[u8], time: i64) -> Option<Vec<u8>> {
+        if self.skin.left == 0 || !self.skin.enabled || self.skin.screen.away || self.skin.pictures.is_open() {
+            return None;
+        }
+        if self.skin.chats.is_focused && self.swallow_paste(key) {
+            return Some(Vec::new());
+        }
+        let (mut others, mut is_taken) = (Vec::new(), false);
+        for part in keys::letters(key) {
+            let (is_ours, go) = self.skin.chats.handle(part, self.skin.left);
+            if !is_ours {
+                others.extend_from_slice(part);
+            }
+            is_taken |= is_ours;
+            match go {
+                Some(_) if !self.skin.is_box_empty() => {
+                    self.skin.chats.forget();
+                    self.voice.note("send your text or clear it first, then choose a chat", time);
+                }
+                Some(Go::New) => self.order("/new".into(), time),
+                Some(Go::Open(id)) => self.order(format!("/resume {id}"), time),
+                None => {}
+            }
+        }
+        is_taken.then_some(others)
+    }
+
+    fn probe_due(&self) -> Option<i64> {
+        self.probe.due().filter(|_| self.skin.enabled && self.skin.screen.alternate && self.here != Some(false))
+    }
+
+    fn chats_due(&self) -> Option<i64> {
+        (self.skin.left > 0 && self.here != Some(false)).then(|| self.skin.chats.due())
+    }
+
+    /// Codex waits for the place of its cursor, whatever else the keys do right now.
+    fn places(&mut self, input: Vec<u8>) -> Vec<u8> {
+        if self.skin.screen.places == 0 || self.pasting {
+            return input;
+        }
+        let left = if self.skin.is_moved() { self.skin.left } else { 0 };
+        let mut rest = Vec::with_capacity(input.len());
+        for part in keys::parts(&input) {
+            match keys::place_from_column(part, left).filter(|_| self.skin.screen.places > 0) {
+                Some(place) => {
+                    self.skin.screen.places -= 1;
+                    self.input.extend(place);
+                }
+                None => rest.extend_from_slice(part),
+            }
+        }
+        rest
     }
 
     /// A switch works at once and stays like that.
@@ -538,7 +663,7 @@ impl App {
                 painter.zen = on;
                 self.fit();
             }
-            "cockpit" => self.fit(),
+            "cockpit" | "chats" => self.fit(),
             "sound" => self.sound.turn(on),
             "speak" => {
                 self.speaker.on = on;
@@ -625,9 +750,10 @@ impl App {
                 None => {}
             }
         }
-        if let Some((command, until)) = self.command
-            && (time > until || self.skin.holds(command))
+        if let Some((command, until)) = &self.command
+            && (time > *until || self.skin.holds(command))
         {
+            let until = *until;
             self.command = None;
             // While Codex works a question can open at any moment. That Enter has to be yours.
             if time <= until && !self.at_work {
@@ -765,6 +891,10 @@ impl App {
                 self.typed(&key, time);
             }
         }
+        if self.chats_due().is_some() && self.skin.chats.follow(time) {
+            self.repaint(time);
+        }
+        self.look_after_screen(time);
         if is_due(self.recall.due) {
             self.recall.restore(&self.skin, &mut self.input);
         }
@@ -790,6 +920,57 @@ impl App {
         self.animate(time);
     }
 
+    /// Cmd+K, which is also the Windows key with K, wipes the window in many terminals. Nobody tells Codex or us, so the terminal is asked where
+    /// its cursor is.
+    fn look_after_screen(&mut self, time: i64) {
+        if self.answers.place && time - self.probe.sent_at > ANSWER_MS {
+            self.answers.place = false;
+            self.probe.silent += 1;
+        }
+        if !self.probe_due().is_some_and(|due| time >= due) {
+            return;
+        }
+        let screen = &self.skin.screen;
+        self.probe.asked_at = time;
+        self.probe.is_idle = time - self.skin.painter.motion.key_at > IDLE_MS;
+        let is_free = self.skin.enabled && screen.alternate && !screen.away && !screen.in_frame && screen.at_rest() && !self.skin.is_holding();
+        if is_free && !self.answers.place {
+            self.probe.place = screen.cursor();
+            self.answers.place = true;
+            self.probe.sent_at = time;
+            self.print(b"\x1b[?6n");
+        }
+    }
+
+    /// The terminal tells where its cursor is: `12;40R`.
+    fn probed(&mut self, answer: &[u8], time: i64) {
+        self.answers.place = false;
+        self.probe.silent = 0;
+        let text = String::from_utf8_lossy(answer);
+        // Some terminals add the number of a page.
+        let numbers: Vec<usize> = text.trim_end_matches('R').split(';').filter_map(|number| number.parse().ok()).collect();
+        let place = numbers.first().zip(numbers.get(1)).map(|(row, column)| (*column, *row));
+        let (x, y) = self.probe.place;
+        // A wiped window keeps the line with the cursor and moves it to the top.
+        let is_wiped = place == Some((x + 1, 1)) && y > 1;
+        if !is_wiped || !std::mem::replace(&mut self.probe.is_doubted, is_wiped) {
+            self.probe.is_doubted = is_wiped;
+            self.probe.asked_at = if is_wiped { 0 } else { self.probe.asked_at };
+            return;
+        }
+        self.probe.is_doubted = false;
+        self.print(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes());
+        self.skin.screen.stale = true;
+        self.skin.come_back();
+        // Whoever presses that key next to Codex wants the menu, as everywhere else.
+        if self.skin.deck.is_open() {
+            self.skin.deck.shut();
+        } else if self.skin.is_deck_free() && !self.skin.pictures.is_open() && !self.skin.player.is_open() {
+            self.open_deck(Page::Main, time);
+        }
+        self.repaint(time);
+    }
+
     fn repaint(&mut self, time: i64) {
         self.frame_at = None;
         self.skin.painter.motion.talk(self.speaker.is_talking(), time);
@@ -801,14 +982,15 @@ impl App {
     }
 
     /// Without our look, or outside its own screen, Codex has the whole window: in an editor it has opened, for example.
-    fn panel(&self, size: libc::winsize) -> usize {
+    fn sides(&self, size: libc::winsize) -> (usize, usize) {
         let is_there = self.skin.enabled && !self.skin.screen.away && (self.skin.screen.alternate || self.skin.frames == 0);
-        if is_there { panel(&self.config, size) } else { 0 }
+        let (left, panel) = if is_there { sides(&self.config, size) } else { (0, 0) };
+        (if self.skin.is_strange { 0 } else { left }, panel)
     }
 
     fn fit(&mut self) {
         let size = pty::size();
-        if self.panel(size) != self.skin.panel {
+        if self.sides(size) != (self.skin.left, self.skin.panel) {
             self.share(size);
             // What stood there goes at once, and not only when Codex has drawn again.
             self.repaint(now());
@@ -823,6 +1005,7 @@ impl App {
         self.print(&out);
         self.skin.player.shut();
         self.voice.leave(&mut self.skin);
+        self.settle();
         if !self.child.signal(libc::SIGSTOP) {
             return;
         }
@@ -855,8 +1038,8 @@ impl App {
 
     /// Gives Codex the columns that the cockpit leaves.
     fn share(&mut self, size: libc::winsize) {
-        self.skin.panel = self.panel(size);
-        self.child.resize(narrow(size, self.skin.panel));
+        (self.skin.left, self.skin.panel) = self.sides(size);
+        self.child.resize(narrow(size, self.skin.left + self.skin.panel));
     }
 
     /// Returns an exit code when it is time to leave.
@@ -888,18 +1071,36 @@ impl App {
         let mut out = Vec::new();
         self.skin.flush(now(), &mut out);
         self.print(&out);
+        self.settle();
         code
+    }
+
+    /// The answer to our last question must not end up in your shell.
+    fn settle(&mut self) {
+        let mut buffer = [0; 256];
+        if self.answers.place
+            && pty::wait(&[(0, false)], Some(SETTLE_MS))[0]
+            && let Ok(Some(size)) = pty::read(0, &mut buffer)
+        {
+            self.input.extend(self.answers.split(&buffer[..size], false, now()).0);
+        }
+        self.answers.place = false;
     }
 }
 
-/// Columns of the cockpit in this window.
-fn panel(config: &Config, size: libc::winsize) -> usize {
-    if config.is_on("cockpit") && !config.is_on("zen") { cockpit::width(size.ws_col as usize, size.ws_row as usize) } else { 0 }
+/// Columns of the chats on the left and of the cockpit on the right.
+fn sides(config: &Config, size: libc::winsize) -> (usize, usize) {
+    let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
+    if config.is_on("zen") {
+        return (0, 0);
+    }
+    let panel = if config.is_on("cockpit") { cockpit::width(cols, rows) } else { 0 };
+    (if config.is_on("chats") { chats::width(cols, rows, panel) } else { 0 }, panel)
 }
 
 /// The window as Codex sees it.
-fn narrow(size: libc::winsize, panel: usize) -> libc::winsize {
-    let cols = size.ws_col - panel as u16;
+fn narrow(size: libc::winsize, taken: usize) -> libc::winsize {
+    let cols = size.ws_col - taken as u16;
     libc::winsize { ws_col: cols, ws_xpixel: (size.ws_xpixel as u32 * cols as u32 / size.ws_col.max(1) as u32) as u16, ..size }
 }
 

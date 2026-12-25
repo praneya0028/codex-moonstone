@@ -3,6 +3,7 @@
 mod answers;
 mod app;
 mod avatar;
+mod chats;
 mod cockpit;
 mod color;
 mod config;

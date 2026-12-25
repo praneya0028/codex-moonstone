@@ -132,6 +132,10 @@ pub struct Screen {
     graphics: Graphics,
     /// Rows were moved, so paint of ours may now be anywhere.
     pub stale: bool,
+    /// A command that counts from the edge of the window or moves whole lines: a tab, a return, a new line.
+    pub has_jumped: bool,
+    /// How often Codex has asked where the cursor is and has no answer yet.
+    pub places: usize,
     /// The cell of the last character, while nothing else came after it.
     last: Option<usize>,
     pen: Pen,
@@ -170,6 +174,8 @@ impl Screen {
             moved: Vec::new(),
             graphics: Graphics { hash: HASH, ..Graphics::default() },
             stale: false,
+            has_jumped: false,
+            places: 0,
             last: None,
             pen: Pen::default(),
             saved: Pen::default(),
@@ -316,6 +322,7 @@ impl Screen {
 
     fn control(&mut self, byte: u8) {
         self.last = None;
+        self.has_jumped |= matches!(byte, 9 | 13);
         match byte {
             8 => {
                 self.pen.x = self.pen.x.saturating_sub(1);
@@ -334,6 +341,7 @@ impl Screen {
     fn escape(&mut self, byte: u8) {
         self.state = State::Ground;
         self.last = None;
+        self.has_jumped |= matches!(byte, b'D' | b'E' | b'M');
         match byte {
             b'[' => {
                 self.params.clear();
@@ -616,6 +624,7 @@ impl Screen {
                     self.pen.wrap = false;
                 }
             }
+            b'n' if first == 6 => self.places += 1,
             b's' => self.saved = self.pen,
             b'u' => self.pen = self.saved,
             _ => {}

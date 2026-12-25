@@ -22,8 +22,9 @@ const NAME: usize = 11;
 const EDGES: usize = 5;
 const MOST_CHANGES: usize = 6;
 const LATE_MS: i64 = 1000;
-const KEYS: [(&str, &str); 7] = [
+const KEYS: [(&str, &str); 8] = [
     ("Ctrl+K", "a menu with everything"),
+    ("/chats", "your earlier chats"),
     ("/panel", "hide or show this side"),
     ("/talk", "speak with me out loud"),
     ("/side", "a second chat beside it"),
@@ -307,13 +308,7 @@ impl Cockpit {
                 let fade = |cell: Cell| {
                     theme.background.map_or(cell, |back| Cell { fg: ink(&cell).mix(back, age), bg: Color::NONE, link: 0, at: cell.at & !(LOCKED | UNDERLINE), ..cell })
                 };
-                let mut line: Vec<Cell> = step.words.iter().take(wide - 2).map(|cell| fade(*cell)).collect();
-                if step.words.len() > wide - 2 {
-                    while line.len() > wide - 3 || line.last().is_some_and(|cell| cell.width != 1) {
-                        line.pop();
-                    }
-                    line.push(quiet.with('…'));
-                }
+                let line: Vec<Cell> = cut(&step.words, wide - 2, quiet).into_iter().map(fade).collect();
                 put(from, at + i, &[fade(mark)]);
                 put(from + 2, at + i, &line);
             }
@@ -327,26 +322,37 @@ impl Cockpit {
             }
         }
         let since = *self.since.get_or_insert(motion.now);
-        let head = (motion.now - since) as f64 / OPENS_MS * rows as f64;
-        if !motion.still && head < rows as f64 {
-            for y in head as usize..rows {
-                canvas.cells[y * cols + left..(y + 1) * cols].fill(Cell::default());
-            }
-            for x in left..cols {
-                canvas.cells[head as usize * cols + x] = Cell::of('━').fg(theme.glow((x - left) as f64 / WIDTH as f64 * 0.6));
-            }
-        }
+        let head = build_up(canvas, theme, motion, since, left..cols);
         // The reactor starts when the light has passed it.
         place.filter(|area| motion.still || head >= (area.1 + area.3) as f64)
     }
 
     pub fn is_opening(&self, now: i64) -> bool {
-        self.since.is_some_and(|since| ((now - since) as f64) < OPENS_MS)
+        is_building(self.since, now)
     }
 
     pub fn close(&mut self) {
         self.since = None;
     }
+}
+
+/// A side builds up from top to bottom behind a line of light. Returns the row of the light.
+pub fn build_up(canvas: &mut Grid, theme: &Theme, motion: &Motion, since: i64, columns: std::ops::Range<usize>) -> f64 {
+    let Grid { cols, rows, .. } = *canvas;
+    let head = (motion.now - since) as f64 / OPENS_MS * rows as f64;
+    if !motion.still && head < rows as f64 {
+        for y in head as usize..rows {
+            canvas.cells[y * cols + columns.start..y * cols + columns.end].fill(Cell::default());
+        }
+        for x in columns.clone() {
+            canvas.cells[head as usize * cols + x] = Cell::of('━').fg(theme.glow((x - columns.start) as f64 / columns.len() as f64 * 0.6));
+        }
+    }
+    head
+}
+
+pub fn is_building(since: Option<i64>, now: i64) -> bool {
+    since.is_some_and(|since| ((now - since) as f64) < OPENS_MS)
 }
 
 /// What the cockpit shows besides the steps.

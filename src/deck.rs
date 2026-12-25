@@ -42,6 +42,8 @@ pub enum Act {
     Talk,
     /// Closes or opens the cockpit.
     Panel,
+    /// Goes to the earlier chats.
+    Chats,
     Page(Page),
     /// Shows a setting without keeping it, or keeps it.
     Try(&'static str, &'static str),
@@ -87,7 +89,7 @@ const MAIN: [Row; 16] = [
     next("Model", "which one, and how hard it thinks", "/model", Act::Command("/model")),
     row("Go back", "change an earlier message", "esc esc", Act::Rewind),
     row("New chat", "a clean start", "/new", Act::Command("/new")),
-    row("Earlier chats", "go on where you stopped", "/resume", Act::Command("/resume")),
+    row("Earlier chats", "on the left, by project", "/chats", Act::Chats),
     row("Make room", "sum the chat up, so it can go on", "/compact", Act::Command("/compact")),
     row("Rename", "give this chat a name", "/rename", Act::Command("/rename")),
     next("What changed", "the changes in your files", "/diff", Act::Command("/diff")),
@@ -520,7 +522,7 @@ mod tests {
         };
         assert_eq!((names("re")[0].as_str(), names("rev")[0].as_str()), ("Rename", "Review"));
         assert_eq!((names("side")[0].as_str(), names("panel")[0].as_str(), names("hide")[0].as_str()), ("Ask on the side", "Right side", "Right side"));
-        assert_eq!(names("resume")[0], "Earlier chats");
+        assert_eq!(names("chats")[0], "Earlier chats");
         assert_eq!((names("rew").len(), names("esc")[0].as_str(), names("mo")[0].as_str()), (0, "Go back", "Model"));
         let mut talking = deck();
         talking.talks = true;
