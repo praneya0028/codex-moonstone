@@ -22,7 +22,7 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 
 ## What is it?
 
-| | |
+| Question | Answer |
 | --- | --- |
 | **Is it a CLI?** | Yes. One small command, `moonstone`. You type it instead of `codex` and work as always |
 | **Is it a copy of Codex?** | No. It starts the `codex` you have installed. Same login, models, tools, MCP servers, chats and commands |
