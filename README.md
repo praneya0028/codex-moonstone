@@ -1,0 +1,325 @@
+<div align="center">
+
+# Moonstone
+
+**Your own Jarvis for the OpenAI Codex CLI.**
+
+An assistant with a face and a voice, pictures you can open, a live view of what is happening.<br>
+Underneath it is the real Codex, unchanged.
+
+[![Moonstone in 48 seconds](docs/moonstone.gif)](docs/moonstone.mp4)
+
+[Watch the video with sound](docs/moonstone.mp4)
+
+</div>
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/praneya0028/codex-moonstone/main/get.sh | sh
+moonstone
+```
+
+That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g @openai/codex`) and macOS or Linux.
+
+## What is it?
+
+| | |
+| --- | --- |
+| **Is it a CLI?** | Yes. One small command, `moonstone`. You type it instead of `codex` and work as always |
+| **Is it a copy of Codex?** | No. It starts the `codex` you have installed. Same login, models, tools, MCP servers, chats and commands |
+| **Does it survive updates of Codex?** | Yes. There is no Codex code in it. Update Codex whenever you like, Moonstone uses the new one the next time you start it. If a new version draws something it does not know, you see Codex's own look for that part |
+| **Does it change what the model gets?** | No. [The tests](#tests) compare every request with plain Codex |
+| **Does it send anything?** | No. No account, no tracking, no server |
+| **What does it cost?** | Nothing. It never makes a request to a model of its own |
+| **How do I get rid of it?** | Type `codex`. Or [remove it](#remove-it) in one line |
+
+## What it can do
+
+### An assistant that is alive
+
+![The reactor on an empty chat](docs/start.png)
+
+It wakes up in a reactor with four real facts around it: the model, the branch or folder, the free memory and whether you can talk to it. With your first message it moves next to the title and stays with you.
+
+It looks around while Codex works, opens its eyes wide when Codex needs a decision and smiles when the work is done. Its name is Rock. Yours can have another one:
+
+```sh
+moonstone set name Luna
+```
+
+### You see that something is happening
+
+![Codex at work](docs/working.png)
+
+A live wave rises when text really arrives. A tiny swimmer crosses the line until the last word is there. New text fades in instead of jumping.
+
+### It talks
+
+```sh
+moonstone set speak on
+```
+
+It greets you, reads the question when Codex needs you and says the first sentence of the answer when a longer task is done. Any key makes it quiet at once. It uses the voices of your computer, so nothing is sent anywhere.
+
+The voices that come with macOS are plain. For a much better one open System Settings, Accessibility, Spoken Content, System Voice, Manage Voices and download a premium voice. Then: `moonstone set speaker "Jamie (Premium)"`.
+
+### You talk
+
+Hold space and speak (macOS 26). The words appear in gray while you talk and land in the box when you let go. Speech becomes text on your Mac. Nothing is sent or saved.
+
+### Pictures you can use
+
+![A picture, opened large](docs/picture.png)
+
+- **Paste or drop** a picture and it is attached, also when its name has spaces, like every screenshot on a Mac. Codex types the path in that case
+- **Click a thumbnail** to see it large, `←` `→` for the next one, enter opens the file
+- **Click the cross** to take it out
+- **Phone photos** (HEIC) work and arrive the right way up
+- **Pictures you have already sent** open the same way
+
+### Clear decisions
+
+![A question from Codex](docs/question.png)
+
+When Codex asks for permission, the command stands on its own between two lines, exactly as Codex wrote it.
+
+### Your own look
+
+![Six companions](docs/companions.png)
+
+Six companions and five themes. When your system changes between light and dark, everything follows live.
+
+```sh
+moonstone avatars            # see them
+moonstone avatar jelly       # pick one
+moonstone themes
+moonstone theme ember
+```
+
+### And the small things
+
+- **Drafts never get lost.** Press up to reuse an old prompt with something half typed. Come back down and your draft is there
+- **A useful last line:** model, limits and when they reset, free memory and how full the context is
+- **Questions wait for you**, a soft sound when you are in another window, a second Esc before anything stops: all of it if you [switch it on](#settings)
+
+## Install
+
+**In one line** (macOS and Linux, Intel and ARM):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/praneya0028/codex-moonstone/main/get.sh | sh
+```
+
+[The script](get.sh) is short, so read it if you like. It gets the program for your computer from the [releases](https://github.com/praneya0028/codex-moonstone/releases), compares its checksum and puts it in `~/.local/bin`. It needs no administrator rights and changes nothing else. `MOONSTONE_BIN=/some/folder` picks another place.
+
+**To update** run the same line again. A session that is open keeps running.
+
+### Build it yourself
+
+With [Rust](https://rustup.rs) it takes less than a minute:
+
+```sh
+git clone https://github.com/praneya0028/codex-moonstone
+cd codex-moonstone
+./install.sh
+```
+
+For talking to it you also need the Xcode command line tools on macOS 26 (`xcode-select --install`).
+
+## First steps
+
+```sh
+moonstone setup          # the status bar: model, limits, memory, context
+moonstone set speak on   # if you want to hear it
+moonstone                # go
+```
+
+`moonstone setup` adds a few marked lines to `~/.codex/config.toml`. It keeps a backup, reads the result again to prove that nothing else changed and takes exactly those lines out again with `moonstone setup --undo`.
+
+Everything you know from Codex works the same: `moonstone resume`, `moonstone "fix the tests"`, `moonstone --model ...`, `/model`, `/review` and so on. Whatever Moonstone does not know goes straight to Codex.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `moonstone` | Codex with this look. All of Codex's own arguments work |
+| `moonstone setup` | adds the status bar, `--undo` removes it |
+| `moonstone settings` | shows every setting |
+| `moonstone set <name> <value>` | changes one |
+| `moonstone themes`, `moonstone theme ember` | shows and picks a theme |
+| `moonstone avatars`, `moonstone avatar fox` | shows and picks a companion |
+| `moonstone --version` | the version of Moonstone and of Codex |
+| `MOONSTONE=0 moonstone` | plain Codex, once |
+| `moonstone -- setup` | sends the word `setup` to Codex as a prompt |
+
+## Settings
+
+They live in `~/.config/moonstone/config.toml`. A new tab uses the new value.
+
+| Setting | At first | What it does |
+| --- | --- | --- |
+| `name` | `Rock` | what your assistant is called |
+| `you` | your first name | what it calls you |
+| `speaker` | `Daniel` | the system voice it speaks with |
+| `hud` | on | the reactor on an empty screen and the live wave |
+| `motion` | on | animations. Off keeps the colors and stops everything that moves |
+| `voice` | on | hold space to talk |
+| `speak` | off | your assistant talks to you |
+| `sound` | off | a soft sound when Codex is done or needs you while you are in another window |
+| `wait_for_me` | off | questions wait for you. In its normal mode Codex can go on without you after two minutes |
+| `ask_twice` | off | Esc and Ctrl+C ask once more before they stop or quit Codex |
+| `zen` | off | no status bar, no key hints, no reactor |
+
+What changes how things behave is off until you ask for it.
+
+## Keys
+
+All keys of Codex stay as they are. These are new:
+
+| Key | What it does |
+| --- | --- |
+| hold space | talk. Esc while you hold it throws the words away |
+| up, with a draft in the box | an old prompt. Down brings the draft back |
+| Ctrl+Y | the draft, after you have changed an old prompt |
+| Cmd+V or Ctrl+V | attaches a picture you have copied |
+| click on a thumbnail | shows it large. `←` `→` next one, enter opens the file, Esc closes |
+| click on `×` | takes the picture out |
+
+## How it works
+
+```
+   your terminal
+        ▲  │
+        │  │ keys, unchanged
+ Codex's │  ▼
+ bytes, ┌──────────────┐
+ plus a │  moonstone   │  follows the screen, paints a few cells
+ little │              │  after each finished frame
+ paint  └──────────────┘
+        ▲  │
+        │  ▼
+   the real codex, in a terminal of its own
+        │
+        ▼
+   models, tools, MCP servers
+```
+
+Moonstone starts the `codex` you have installed in a terminal of its own and passes every byte through unchanged, in both directions. Right after Codex finishes drawing a frame, Moonstone paints a few cells on top: the lines around the input, colors, a label here and there. Codex never knows.
+
+That is also why updates are safe. Moonstone contains no Codex code. If a new Codex draws something Moonstone does not recognise, you simply see Codex's own look for that part.
+
+Three rules keep it honest:
+
+1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor, the wave and the swimmer use empty space only and go away when text comes.
+2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above and what you have switched on yourself.
+3. **If anything goes wrong inside Moonstone, its look switches off** and Codex carries on.
+
+## Is it safe?
+
+- **It sends nothing.** There is no network code in it: no account, no tracking, no update check. Codex talks to its models as before.
+- **It does not read your Codex login.** `moonstone setup` is the only command that changes a file of Codex. It keeps a copy next to it, `config.toml.before-moonstone`.
+- **What the model gets is what Codex sends.** The tests compare the requests. What you ask Moonstone to do differently is different, of course: a picture is attached where Codex would type its path, a phone photo arrives as an upright JPEG, `wait_for_me` keeps a question open.
+- **Text on the screen cannot press keys.** Nothing that a model, a web page or a file prints makes Moonstone type, approve or open something. Only your keys, your clicks and your voice do.
+- **Your name** comes from the account on your computer and stays there.
+- **Speech** is turned into text by the engines of macOS on your Mac. Moonstone saves nothing of it.
+- **Photos** that Codex cannot read are converted into `~/.cache/moonstone/pictures`, a folder only you can open. The ones older than a week are deleted the next time one is converted.
+- **No shell is involved** when it starts a tool of the system. [Every release](.github/workflows/release.yml) is built on GitHub from this source and comes with a checksum.
+
+Found something? Please report it as a [security advisory](https://github.com/praneya0028/codex-moonstone/security/advisories/new) and not as an issue.
+
+## Speed
+
+Measured on a Mac with Codex 0.180.0 in a window of 211 by 63:
+
+| | Codex | Moonstone |
+| --- | --- | --- |
+| from the start until you can type | about 100 ms | about 100 ms |
+| from a key to its letter | 6.6 ms | 6.5 ms |
+
+It is one program of a little more than a megabyte and uses about 25 MB of memory. While nothing moves it does nothing at all. Typing takes the same time while Codex works. As long as you type the pictures hold still, so a letter never waits behind one.
+
+## Tests
+
+Nothing here costs money. The tests talk to a fake model on your own computer and never to a real one.
+
+**Unit tests**, a few seconds:
+
+```sh
+cargo test --release
+```
+
+One of them plays random sessions, 1500 at a time: cut sequences, resizes, pictures, wide letters, in an order Codex would never use. A second terminal checks that nothing breaks and that nothing of Moonstone stays behind. For many more:
+
+```sh
+SEEDS=1500..50000 cargo test --release survives_anything
+```
+
+Case 43615 is known to fail: a Hindi letter group on the last column of the window.
+
+**Side by side with your Codex**, about two minutes. You need Node 20.11 or newer. The first run downloads three packages:
+
+```sh
+tests/check.sh                 # everything
+tests/check.sh tools input     # some groups, see tests/steps
+PICTURES=1 tests/check.sh      # with the pictures on
+```
+
+It runs `codex` and `moonstone` with the same keys and compares every screen, every cursor and every request to the model. A [workflow](.github/workflows/codex.yml) runs it with the newest Codex. You can run it after an update too. The end looks like this:
+
+```
+375 screens and 52 requests are the same. Nothing differs.
+```
+
+Before you send a change, also run `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+
+## Problems and answers
+
+**The companion is made of blocks.** Your terminal shows no pictures or you are in tmux or on another computer over SSH. See [Terminals](#terminals).
+
+**It looks like plain Codex.** The terminal has no full color. Check that `echo $COLORTERM` says `truecolor`.
+
+**There is no reactor.** It needs an empty new chat, at least 28 rows and a terminal with pictures. `moonstone set hud on` switches it on.
+
+**There is no status bar.** Run `moonstone setup` and open a new tab.
+
+**Holding space only types spaces.** Talking needs macOS 26 and the Xcode command line tools. Install them and run `./install.sh` again. The first time macOS asks for the microphone.
+
+**`command not found: moonstone`.** Add `~/.local/bin` to your `PATH`.
+
+**Something looks wrong after an update of Codex.** Run `tests/check.sh`. `MOONSTONE=0 moonstone` or simply `codex` always gives you the original.
+
+**Can I use it next to Codex?** Yes. They share the same chats, settings and login.
+
+## Remove it
+
+```sh
+moonstone setup --undo
+rm -rf ~/.local/bin/moonstone ~/.local/bin/moonstone-voice ~/.config/moonstone ~/.cache/moonstone ~/.codex/config.toml.before-moonstone
+```
+
+## For developers
+
+One small Rust program without a framework. Every file does one thing:
+
+| File | |
+| --- | --- |
+| `src/main.rs` | the commands |
+| `src/launch.rs`, `src/pty.rs` | starting Codex in a terminal of its own |
+| `src/app.rs` | the one loop: keys, Codex, microphone, animation |
+| `src/screen.rs`, `src/grid.rs`, `src/line.rs` | follows what Codex draws, like a terminal does |
+| `src/skin.rs` | decides when to paint and sends only what differs |
+| `src/paint.rs` | turns a Codex screen into this one, one painter per part |
+| `src/motion.rs` | everything that moves and when it stops |
+| `src/sprite.rs`, `src/stage.rs` | draws the pictures and puts them on the terminal |
+| `src/hud.rs`, `src/persona.rs` | the facts around the reactor, the greeting and the voice |
+| `src/pictures.rs`, `src/paste.rs` | attached pictures |
+| `src/voice.rs`, `voice/moonstone-voice.swift` | talking |
+| `src/recall.rs`, `src/keys.rs`, `src/answers.rs` | old prompts, keys, answers of the terminal |
+| `src/setup.rs`, `src/statusline.rs`, `src/config.rs` | the status bar and the settings |
+| `src/color.rs`, `src/avatar.rs`, `src/sound.rs` | themes, the companion in blocks, sounds |
+| `tests/` | the comparison with Codex and its fake model |
+
+For tests of your own there are `MOONSTONE_CODEX` (another program instead of `codex`), `MOONSTONE_AUDIO_FILE` (a recording instead of the microphone), `MOONSTONE_SPEAKER` and `MOONSTONE_PLAYER` (other programs instead of `say` and `afplay`) and `MOONSTONE_THEME`.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). Moonstone is an independent project. It is not made, sponsored or endorsed by OpenAI or anyone else. Codex is a product of OpenAI. All other names belong to their owners.

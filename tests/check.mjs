@@ -1,0 +1,212 @@
+// Runs codex and moonstone side by side against a fake model, presses the same keys and compares every screen and every request.
+//   node check.mjs [path to moonstone] [group ...]
+import { execFileSync, spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { setTimeout as sleep } from 'node:timers/promises'
+import pty from 'node-pty'
+import headless from '@xterm/headless'
+import { norm } from './norm.mjs'
+import { modern } from './wide.mjs'
+import SCRIPTS from './scripts.mjs'
+
+const here = import.meta.dirname
+const [moonstone = 'moonstone', ...only] = process.argv.slice(2)
+const groups = fs.readdirSync(path.join(here, 'steps')).map(file => path.basename(file, '.json')).filter(name => !only.length || only.includes(name))
+// Both sides get folder names of the same length, so lines wrap at the same place.
+const root = fs.realpathSync(fs.mkdtempSync('/tmp/look-'))
+const SLOW = { input: 2200 }
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+const SIDES = { codex: ['codex', '--no-daemon'], moonstone: [moonstone, '--no-daemon'] }
+let port = 21000 + (process.pid * 37 % 40000)
+
+fs.writeFileSync(path.join(root, 'editor.sh'), '#!/bin/sh\nprintf "from editor" >> "$1"\n', { mode: 0o755 })
+
+// A home folder with nothing of yours in it.
+function prepare(group, side) {
+  const home = path.join(root, { codex: 'a', moonstone: 'b' }[side], 'home', group)
+  const work = path.join(root, { codex: 'a', moonstone: 'b' }[side], 'work', group)
+  fs.mkdirSync(home, { recursive: true })
+  fs.mkdirSync(work, { recursive: true })
+  execFileSync('git', ['init', '-q', work])
+  fs.writeFileSync(path.join(work, 'dot.png'), Buffer.from(PIXEL, 'base64'))
+  fs.writeFileSync(path.join(work, 'readme.md'), 'hello\n')
+  const models = path.join(os.homedir(), '.codex', 'models_cache.json')
+  if (fs.existsSync(models)) fs.copyFileSync(models, path.join(home, 'models_cache.json'))
+  const [url, log] = [`http://127.0.0.1:${++port}/v1`, path.join(home, 'requests.jsonl')]
+  fs.writeFileSync(log, '')
+  fs.writeFileSync(path.join(home, 'config.toml'), `model_provider = "mock"
+check_for_update_on_startup = false
+[model_providers.mock]
+name = "mock"
+base_url = "${url}"
+env_key = "MOCK_KEY"
+wire_api = "responses"
+[projects."${fs.realpathSync(work)}"]
+trust_level = "trusted"
+[mcp_servers.echo]
+command = "${process.execPath}"
+args = ["${path.join(here, 'server.mjs')}"]
+[tui]
+screen_reader_detection_done = true
+recap_2026_seen = true
+`)
+  return { home, work: fs.realpathSync(work), log, port, group }
+}
+
+async function drive({ home, work, port, log, group }, command) {
+  const server = spawn(process.execPath, [path.join(here, 'mock.mjs'), port, log, work, SLOW[group] ?? 200], { stdio: 'ignore' })
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ORCA|MOONSTONE|CODEX|CLAUDE)/.test(name)))
+  // Never the real microphone, editor or settings.
+  Object.assign(env, { CODEX_HOME: home, XDG_CONFIG_HOME: home, MOCK_KEY: 'x', TERM: 'xterm-256color', COLORTERM: 'truecolor', MOONSTONE_AUDIO_FILE: '/dev/null', EDITOR: path.join(root, 'editor.sh'), VISUAL: path.join(root, 'editor.sh') })
+  if (process.env.PICTURES) Object.assign(env, { TERM_PROGRAM: 'Orca', ORCA_IMAGE_PROTOCOL: 'kitty' })
+  const [cols, rows] = [110, 44]
+  const term = modern(new headless.Terminal({ cols, rows, allowProposedApi: true, scrollback: 0, logLevel: 'off' }))
+  let [last, drawing, cursor, exited] = [0, false, true, false]
+  for (const [final, on] of [['h', true], ['l', false]]) {
+    term.parser.registerCsiHandler({ prefix: '?', final }, modes => {
+      if (modes.includes(2026)) drawing = on
+      if (modes.includes(25)) cursor = on
+      return false
+    })
+  }
+  const child = pty.spawn(command[0], command.slice(1), { cols, rows, cwd: work, env, name: 'xterm-256color', encoding: null })
+  const letters = new StringDecoder('utf8')
+  child.onExit(() => { exited = true })
+  child.onData(data => {
+    const text = Buffer.from(data).toString('latin1')
+    last = Date.now()
+    term.write(letters.write(data))
+    if (text.includes('\x1b]11;?')) child.write('\x1b]11;rgb:2424/2727/2e2e\x1b\\')
+    if (text.includes('\x1b]10;?')) child.write('\x1b]10;rgb:ffff/ffff/ffff\x1b\\')
+  })
+  term.onData(data => child.write(data))
+  const screen = () => Array.from({ length: term.rows }, (_, y) => term.buffer.active.getLine(y).translateToString(true))
+  const screens = {}
+  const steps = JSON.parse(fs.readFileSync(path.join(here, 'steps', `${group}.json`), 'utf8').replaceAll('IMG', path.join(work, 'dot.png')))
+  for (const step of steps) {
+    if (exited) break
+    if (step.until) {
+      const end = Date.now() + (step.max ?? 9000)
+      while (Date.now() < end && !exited && !new RegExp(step.until).test(screen().join('\n'))) await sleep(25)
+      await sleep(step.after ?? 150)
+    }
+    if (step.resize) {
+      term.resize(...step.resize)
+      child.resize(...step.resize)
+    }
+    if (step.key) child.write(step.key)
+    if (step.wait) await sleep(step.wait)
+    if (!step.snap) continue
+    for (const end = Date.now() + 500; Date.now() < end && Date.now() - last < 60;) await sleep(10)
+    for (let i = 0; i < 200; i++) {
+      await new Promise(done => term.write('', done))
+      if (!drawing) break
+      await sleep(1)
+    }
+    const { cursorX, cursorY } = term.buffer.active
+    screens[step.snap] = { rows: screen(), cursor: cursor ? `${cursorX},${cursorY}` : 'hidden' }
+  }
+  if (!exited) {
+    for (let i = 0; i < 2 && !exited; i++) { child.write('\x03'); await sleep(250) }
+    await sleep(400)
+    if (!exited) child.kill('SIGTERM')
+  }
+  server.kill()
+  return { screens, ended: exited }
+}
+
+// Times, ids and folders differ from run to run.
+const steady = text => text.replaceAll(/look-\w+\/\w\//g, 'look/').replaceAll(/…\/[ab]\/work/g, '…/work').replaceAll(/\d{1,2}:\d\d(:\d\d)? ?[AP]M/g, 'TIME').replaceAll(/<?\d+(\.\d+)?m?s\b/g, 'DUR')
+  .replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{20,}/g, 'ID').replaceAll(/pid \d+/g, 'PID').replace(/Tip: .*/, 'Tip')
+
+function words({ rows }) {
+  const out = []
+  const skip = {}
+  rows.forEach((row, y) => row.split('│').forEach((part, side) => {
+    if ((skip[side] ?? -1) >= y) return
+    const header = />_ OpenAI Codex/.test(part) ? 1 : /Moonstone \d/.test(part) ? 2 : 0
+    if (header) skip[side] = y + header
+    const line = header ? 'HEADER' : norm(steady(part))
+    // The link and the cross that our look adds to a thumbnail.
+    if (line && !(process.env.PICTURES && ['view', '×'].includes(line))) out.push(line)
+  }))
+  return out
+}
+
+// The lines of scripts.mjs that can be read on this screen without a single letter missing.
+function whole(screen) {
+  const plain = text => text.replaceAll(/[\s\u200b\u00ad]/g, '')
+  const rows = (screen?.rows ?? []).map(plain)
+  return SCRIPTS.filter(line => rows.some(row => row.includes(plain(line))))
+}
+
+function requests(log) {
+  const sorted = value => value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])])) : Array.isArray(value) ? value.map(sorted) : value
+  return fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => {
+    const { client_metadata, ...body } = JSON.parse(line).body
+    for (const item of body.input ?? []) {
+      // Codex keeps answers in an unordered map.
+      if (typeof item.output === 'string' && item.output.startsWith('{')) item.output = sorted(JSON.parse(item.output))
+    }
+    return steady(JSON.stringify(sorted(body))).replaceAll(/\b1[78]\d{8,11}\b/g, 'STAMP').replaceAll(/(Wall time:? |Duration: )[\d.]+/g, '$1N').replaceAll(/\d\d:\d\d:\d\d(\.\d+)?Z?/g, 'T')
+  }).sort()
+}
+
+let [same, wrong, sent] = [0, 0, 0]
+// Rows that only our look has: the facts around the reactor, where Codex has an empty row or its logo. They are listed at the end.
+const added = new Set()
+const LOGO = /^[\s\u2800-\u28ff]*$/
+function withoutFacts(plain, ours) {
+  if (!process.env.PICTURES || !ours) return [plain, ours]
+  const middle = y => y > plain.rows.length * 0.2 && y < plain.rows.length * 0.8 && LOGO.test(plain.rows[y])
+  // While they appear, the end of every word is signs for a moment: `MOD*-/   ME.+`.
+  const starts = (text, pairs) => pairs.some(([left, right]) => [...left, ''].some((_, i) => text.startsWith(left.slice(0, i)) && right.startsWith(text.slice(i))))
+  const FACTS = [['MODEL', 'MEMORY'], ['BRANCH', 'VOICE'], ['FOLDER', 'VOICE'], ['Codex', `${/(\d+)% free/.exec(ours.rows.join())?.[1] ?? ''}%free`], ['main', 'holdspace'], ['main', 'off'], ['master', 'holdspace'], ['master', 'off']]
+  const isFact = row => /─•|•─/.test(row) || starts(row.replace(/[\s/=+<>:.|\\*~•─-]/g, ''), FACTS)
+  return [
+    { ...plain, rows: plain.rows.map((row, y) => middle(y) ? '' : row) },
+    { ...ours, rows: ours.rows.map((row, y) => middle(y) && isFact(row) ? (added.add(row.replace(/\s+/g, ' ').trim()), '') : row) },
+  ]
+}
+const fail = text => { wrong++; console.log(`  ✗ ${text}`) }
+
+async function check(group) {
+  const sides = Object.keys(SIDES).map(side => prepare(group, side))
+  const [codex, ours] = await Promise.all(sides.map((side, i) => drive(side, Object.values(SIDES)[i])))
+  if (codex.ended !== ours.ended) fail(`${group}: only one of them ended`)
+  for (const name of Object.keys(codex.screens)) {
+    const [screen, other] = withoutFacts(codex.screens[name], ours.screens[name])
+    const [a, b] = [words(screen), other ? words(other) : []]
+    if (group === 'scripts') {
+      // Codex can leave pieces of old letters behind in these. Ours may be cleaner, but nothing may be missing.
+      const lost = whole(screen).filter(line => !whole(other).includes(line))
+      if (lost.length) fail(`${group}, ${name}: not whole in moonstone ${JSON.stringify(lost)}`)
+      else same++
+      continue
+    }
+    if (process.env.SHOW && a.join('\n') !== b.join('\n')) for (const side of [screen, other]) console.log(side?.rows.map((row, y) => `${y}|${row}`).filter(row => /\|\S|\| +\S/.test(row)).join('\n'), '\n----')
+    if (a.join('\n') !== b.join('\n')) fail(`${group}, ${name}\n      codex ${JSON.stringify(a.filter(line => !b.includes(line)).slice(0, 2))}\n      moonstone  ${JSON.stringify(b.filter(line => !a.includes(line)).slice(0, 2))}`)
+    else if (screen.cursor !== other.cursor) fail(`${group}, ${name}: cursor ${screen.cursor} and ${other.cursor}`)
+    else same++
+  }
+  const [a, b] = sides.map(side => requests(side.log))
+  if (a.join('\n') !== b.join('\n')) {
+    const i = a.findIndex((line, i) => line !== b[i])
+    const at = (a[i] ?? '').split('').findIndex((ch, k) => ch !== b[i]?.[k])
+    const near = line => JSON.stringify((line ?? 'nothing').slice(Math.max(0, at - 80), at + 240))
+    fail(`${group}: what the model receives differs (${a.length} and ${b.length} requests)\n      codex ${near(a[i])}\n      moonstone  ${near(b[i])}`)
+  }
+  else sent += a.length
+  console.log(`${group}: done`)
+}
+
+console.log(`${execFileSync('codex', ['--version']).toString().trim()} against ${execFileSync(moonstone, ['--version']).toString().split('\n')[0]}`)
+const queue = [...groups]
+await Promise.all([0, 1, 2].map(async () => { while (queue.length) await check(queue.shift()) }))
+if (added.size) console.log(`\nadded around the reactor:\n  ${[...added].join('\n  ')}`)
+console.log(`\n${same} screens and ${sent} requests are the same. ${wrong ? `${wrong} are not.` : 'Nothing differs.'}`)
+if (root.includes('/look-') && !process.env.KEEP) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+process.exit(wrong ? 1 : 0)

@@ -1,0 +1,1 @@
+[{"until": "for shortcuts", "max": 15000, "after": 900}, {"key": "lookalike test", "wait": 250}, {"key": "\r"}, {"until": "All done", "max": 9000, "after": 900, "snap": "end"}, {"key": "lookalike again", "wait": 250}, {"key": "\r"}, {"until": "(All done[^]*){1}", "max": 9000, "after": 2500, "snap": "end2"}]

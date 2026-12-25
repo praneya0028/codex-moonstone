@@ -1,0 +1,1424 @@
+//! Sits between Codex and the terminal. Codex's own bytes always pass through unchanged and the look is added right after each frame.
+
+use std::path::PathBuf;
+
+use crate::color::{Color, Theme};
+use crate::grid::*;
+use crate::hud;
+use crate::keys;
+use crate::line::Line;
+use crate::paint::{Composer, Cursor, Frame, INPUT_COLUMN, Painter};
+use crate::persona;
+use crate::pictures::Pictures;
+use crate::screen::{Placed, Screen};
+use crate::stage::{self, Stage};
+
+const FRAME_START: &[u8] = b"\x1b[?2026h";
+const BACKGROUND: &[u8] = b"\x1b]11;rgb:";
+const LONGEST_FACT: usize = 28;
+const FACTS_MS: i64 = 1000;
+/// Column, row, columns and rows.
+type Area = (usize, usize, usize, usize);
+
+const FRAME_END: &[u8] = b"\x1b[?2026l";
+const CALM_MS: i64 = 400;
+
+/// Spoken words that Codex does not have yet, or that are still turning from gray to solid.
+#[derive(Clone, Default)]
+pub struct Speech {
+    pub text: String,
+    pub wave: Option<char>,
+    /// Letters already painted solid, once Codex has the words.
+    pub lit: f64,
+    pub sent: Option<Anchor>,
+}
+
+pub type Anchor = (usize, usize, Option<usize>);
+
+pub struct Skin {
+    pub screen: Screen,
+    pub theme: Theme,
+    pub painter: Painter,
+    pub enabled: bool,
+    /// The copy of the screen can no longer be trusted.
+    lost: bool,
+    pub composer: Option<Composer>,
+    pub note: Option<String>,
+    pub speech: Option<Speech>,
+    pub shown: Grid,
+    canvas: Grid,
+    painted: Vec<bool>,
+    text: Vec<Vec<char>>,
+    pending: Vec<u8>,
+    colors: [Option<Color>; 2],
+    cursor_hidden: bool,
+    scrolled_at: i64,
+    /// Frames Codex has finished so far.
+    pub frames: u64,
+    pub pictures: Pictures,
+    pub stage: Stage,
+    /// What your assistant is called, and what it calls you.
+    pub name: String,
+    pub you: String,
+    pub has_voice: bool,
+    /// Where Codex works.
+    pub folder: PathBuf,
+    facts_at: i64,
+}
+
+impl Skin {
+    pub fn new(cols: usize, rows: usize, theme: &str) -> Self {
+        Skin {
+            screen: Screen::new(cols, rows),
+            theme: Theme::named(theme),
+            painter: Painter::default(),
+            enabled: true,
+            lost: false,
+            composer: None,
+            note: None,
+            speech: None,
+            shown: Grid::new(cols, rows),
+            canvas: Grid::new(cols, rows),
+            painted: vec![false; cols * rows],
+            text: Vec::new(),
+            pending: Vec::new(),
+            colors: [None, None],
+            cursor_hidden: false,
+            scrolled_at: i64::MIN / 2,
+            frames: 0,
+            pictures: Pictures::default(),
+            stage: Stage::default(),
+            name: String::new(),
+            you: String::new(),
+            has_voice: false,
+            folder: PathBuf::new(),
+            facts_at: 0,
+        }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.screen.resize(cols, rows);
+        self.shown = Grid::new(cols, rows);
+        self.canvas = Grid::new(cols, rows);
+        self.painted = vec![false; cols * rows];
+        // What was known about the old window says nothing about the new one.
+        self.composer = None;
+        self.text.clear();
+    }
+
+    /// Keys on their way to Codex. Only looked at, never changed.
+    pub fn notice(&mut self, input: &[u8], now: i64) {
+        if !keys::is_quiet(input) {
+            self.painter.motion.key_at = now;
+        }
+        let has = |text: &[u8]| input.windows(text.len()).any(|part| part == text);
+        if [&b"\x1b[<64;"[..], b"\x1b[<65;", b"\x1b[<66;", b"\x1b[<67;", b"\x1b[5~", b"\x1b[6~"].into_iter().any(has) {
+            self.scrolled_at = now;
+        }
+    }
+
+    /// The terminal tells one of its colors, `ESC ] 11 ; rgb:2424/2727/2e2e`. Returns false when Codex has not asked for it.
+    pub fn color(&mut self, answer: &[u8]) -> bool {
+        let which = usize::from(answer.starts_with(BACKGROUND));
+        if let Some(color) = terminal_color(&answer[BACKGROUND.len()..]) {
+            self.colors[which] = Some(color);
+        }
+        let (front, back) = (self.colors[0], self.colors[1]);
+        if self.screen.asked == 0 {
+            self.theme.set(back, front);
+            return false;
+        }
+        self.screen.asked -= 1;
+        self.theme.start(back, front);
+        true
+    }
+
+    /// The colors a recording or a test starts with.
+    pub fn learn(&mut self, answers: &[u8]) {
+        for answer in keys::parts(answers) {
+            self.screen.asked = 1;
+            self.color(answer);
+        }
+    }
+
+    /// Whether this terminal tells its colors, and whether it can be asked right now.
+    pub fn can_ask(&self) -> bool {
+        self.enabled && self.colors[1].is_some() && self.screen.alternate && !self.screen.in_frame && !self.is_holding() && self.screen.at_rest()
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], now: i64, out: &mut Vec<u8>) {
+        let joined;
+        let mut data = bytes;
+        if !self.pending.is_empty() {
+            joined = [std::mem::take(&mut self.pending), bytes.to_vec()].concat();
+            data = &joined;
+        }
+        while let Some(at) = data.windows(FRAME_END.len()).position(|part| part == FRAME_END) {
+            self.follow(&data[..at]);
+            out.extend_from_slice(&data[..at]);
+            self.overlay(now, out);
+            self.frames += 1;
+            self.follow(FRAME_END);
+            out.extend_from_slice(FRAME_END);
+            data = &data[at + FRAME_END.len()..];
+        }
+        // The end of a frame can be cut in two. Hold back what may be its first half.
+        let held = (1..FRAME_END.len()).rev().find(|&size| data.ends_with(&FRAME_END[..size])).unwrap_or(0);
+        let (rest, held) = data.split_at(data.len() - held);
+        self.follow(rest);
+        out.extend_from_slice(rest);
+        self.pending = held.to_vec();
+    }
+
+    /// Keeps track of what Codex draws. Its output must always get through, so a fault here only switches the look off.
+    fn follow(&mut self, bytes: &[u8]) {
+        if !self.lost && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.screen.feed(bytes))).is_err() {
+            self.lost = true;
+            self.enabled = false;
+            self.composer = None;
+        }
+    }
+
+    pub fn is_holding(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn flush(&mut self, out: &mut Vec<u8>) {
+        let held = std::mem::take(&mut self.pending);
+        self.follow(&held);
+        out.extend_from_slice(&held);
+    }
+
+    /// A frame of our own, for animations and voice.
+    pub fn repaint(&mut self, now: i64, out: &mut Vec<u8>) {
+        // Never write into the middle of something Codex is still sending, such as a picture.
+        if self.lost || self.screen.in_frame || self.is_holding() || !self.screen.at_rest() {
+            return;
+        }
+        let mut body = Vec::new();
+        self.overlay(now, &mut body);
+        if !body.is_empty() {
+            out.extend_from_slice(FRAME_START);
+            out.append(&mut body);
+            out.extend_from_slice(FRAME_END);
+        }
+    }
+
+    /// True while one of the short animations still has frames to show.
+    pub fn is_moving(&self, now: i64) -> bool {
+        self.enabled && (now < self.painter.motion.until || self.pictures.is_moving(now))
+    }
+
+    fn overlay(&mut self, now: i64, out: &mut Vec<u8>) {
+        if self.lost {
+            return self.stage.clear(out);
+        }
+        if self.screen.cursor_saved {
+            return;
+        }
+        // Outside its own screen Codex is a guest in your shell. Nothing there is ours to paint or to clean up.
+        if !self.screen.alternate {
+            self.composer = None;
+            self.painted.fill(false);
+            self.stage.forget();
+            return self.hide_cursor(out);
+        }
+        // Codex's own output must always get through, so any fault in here only switches the look off.
+        let start = out.len();
+        let shown = self.stage.shown;
+        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.design(now);
+            self.pictures.make_room(&self.screen, out);
+            // The large picture has the stage for itself, and Codex's own pictures come first.
+            let is_free = self.enabled && !self.screen.away && !self.pictures.is_open();
+            let mut wishes = std::mem::take(&mut self.painter.wishes);
+            wishes.retain(|wish| is_free && !self.screen.placed.values().any(|placed| placed.meets(wish.area)));
+            let left = self.stage.leave(&wishes, out);
+            self.pictures.left.extend(left);
+            let areas: Vec<Area> = self.pictures.area().into_iter().chain(wishes.iter().map(|wish| wish.area)).collect();
+            let touched = self.emit(&areas, out);
+            let (large, wished) = touched.split_at(touched.len() - wishes.len());
+            self.pictures.place(large.contains(&true), &mut self.screen, out);
+            let is_typing = self.painter.motion.is_typing();
+            if self.stage.place(&wishes, wished, &self.theme, self.pictures.cell, is_typing, out) {
+                self.painter.motion.follow_up();
+            }
+            self.hide_cursor(out);
+        }));
+        if painted.is_err() {
+            out.truncate(start);
+            self.stage.shown = shown;
+            self.stage.clear(out);
+            self.enabled = false;
+            self.composer = None;
+        }
+    }
+
+    fn design(&mut self, now: i64) {
+        self.composer = None;
+        self.canvas.clone_from(&self.screen.grid);
+        if !self.enabled || self.screen.away {
+            return;
+        }
+        self.text.resize(self.canvas.rows, Vec::new());
+        for (y, text) in self.text.iter_mut().enumerate() {
+            text.clear();
+            text.extend(self.screen.grid.row(y).iter().map(Cell::column));
+        }
+        self.painter.hello = self.screen.cells(&persona::greeting(&self.you));
+        self.painter.name = self.screen.cells(&self.name);
+        let (wide, tall) = stage::cell_of(self.pictures.cell);
+        self.painter.shape = tall / wide;
+        let (x, y) = self.screen.cursor();
+        let frame = Frame {
+            source: &self.screen.grid,
+            text: &self.text,
+            theme: &self.theme,
+            cursor: Cursor { x, y, visible: self.screen.cursor_visible },
+            speaking: self.speech.is_some(),
+            running: self.screen.running,
+            needs_you: self.screen.needs_you,
+            calm: now - self.scrolled_at < CALM_MS,
+        };
+        self.composer = self.painter.paint(&frame, &mut self.canvas, now);
+        self.look_ahead(now);
+        if self.theme.is_turned() {
+            // Codex still picks its colors for the other background.
+            for (cell, source) in self.canvas.cells.iter_mut().zip(&self.screen.grid.cells) {
+                for (color, native) in [(&mut cell.fg, source.fg), (&mut cell.bg, source.bg)] {
+                    if *color == native && color.is_rgb() {
+                        *color = color.mirrored();
+                    }
+                }
+            }
+        }
+        self.pictures.find(&self.screen, self.composer, now);
+        self.pictures.find_sent(&self.screen, if self.composer.is_some() { &self.painter.messages } else { &[] });
+        let Some(composer) = self.composer else { return self.pictures.paint(&mut self.canvas, &mut self.screen, &self.theme, now) };
+        let mut top = composer.start;
+        if let Some(speech) = self.speech.clone() {
+            if speech.sent.is_some_and(|sent| sent != self.anchor()) {
+                self.tint(&speech);
+            } else {
+                top = self.speak(&speech);
+                // The box has grown over the rows above it.
+                self.painter.wishes.retain(|wish| wish.area.1 + wish.area.3 <= top || wish.area.1 > composer.end);
+            }
+        }
+        if let Some(note) = &self.note {
+            let label = self.screen.cells(&format!(" {note} "));
+            if composer.width > label.len() + 2 {
+                let first = top * self.canvas.cols + composer.left + composer.width - label.len() - 2;
+                for (i, cell) in label.into_iter().enumerate() {
+                    self.canvas.cells[first + i] = cell.at(BOLD).fg(self.painter.motion.shimmer(&self.theme, i));
+                }
+            }
+        }
+        self.pictures.paint(&mut self.canvas, &mut self.screen, &self.theme, now);
+    }
+
+    /// Gets ready what the large reactor needs for the next frame.
+    fn look_ahead(&mut self, now: i64) {
+        let Some(size) = self.painter.core_size else {
+            self.painter.core_ready = false;
+            if !self.painter.messages.is_empty() {
+                self.stage.drop_core();
+            }
+            return;
+        };
+        self.painter.core_ready = self.stage.is_core_ready(&self.theme, self.pictures.cell, size);
+        if !self.painter.core_ready {
+            self.painter.motion.look_again();
+        }
+        if now - self.facts_at < FACTS_MS && !self.painter.facts.is_empty() {
+            return;
+        }
+        self.facts_at = now;
+        let facts = hud::facts(self.painter.model(), &self.folder, self.has_voice);
+        self.painter.facts = facts.into_iter().map(|(label, value)| (label, self.screen.cells(&shortened(&value)))).collect();
+    }
+
+    pub fn anchor(&self) -> Anchor {
+        let (x, y) = self.screen.cursor();
+        (x, y, self.composer.map(|composer| composer.start))
+    }
+
+    /// The gray speech has its own wave at the end, so the real cursor is hidden while it shows.
+    fn hide_cursor(&mut self, out: &mut Vec<u8>) {
+        if std::mem::take(&mut self.screen.cursor_changed) {
+            self.cursor_hidden = false;
+        }
+        let waiting = self.speech.as_ref().is_some_and(|speech| speech.sent.is_none_or(|sent| sent == self.anchor()));
+        let hide = (waiting && self.composer.is_some() || self.pictures.is_open()) && self.screen.cursor_visible;
+        if hide != self.cursor_hidden {
+            self.cursor_hidden = hide;
+            if hide {
+                out.extend_from_slice(b"\x1b[?25l");
+            } else if self.screen.cursor_visible {
+                out.extend_from_slice(b"\x1b[?25h");
+            }
+        }
+    }
+
+    /// Draws the words where Codex will put them, growing the box upwards when they need more lines.
+    fn speak(&mut self, speech: &Speech) -> usize {
+        let composer = self.composer.expect("only called with an input box");
+        let Composer { start, end, left, width, .. } = composer;
+        let cols = self.canvas.cols;
+        let (cursor_x, cursor_y) = self.screen.cursor();
+        let take = |y: usize, from: usize, to: usize| self.canvas.cells[y * cols + from..y * cols + to.max(from)].to_vec();
+        let blank = |cell: &Cell| cell.is(' ') && cell.width > 0;
+        let mut lines: Vec<Vec<Cell>> = (start + 1..cursor_y).map(|y| take(y, left, left + width)).collect();
+        let mut after: Vec<Cell> = Vec::new();
+        let trim = |cells: &mut Vec<Cell>| {
+            while cells.last().is_some_and(blank) {
+                cells.pop();
+            }
+        };
+        for y in cursor_y..end {
+            let from = if y == cursor_y { cursor_x } else { left + INPUT_COLUMN };
+            for x in from..left + width {
+                let i = y * cols + x;
+                after.push(if self.screen.grid.cells[i].has(DIM) { Cell::default() } else { self.canvas.cells[i] });
+            }
+            trim(&mut after);
+            if y + 1 < end {
+                after.push(Cell::default());
+            }
+        }
+        trim(&mut after);
+
+        // The newest letters start darker and settle into gray.
+        let ink = self.theme.palette.speech;
+        let words = if speech.text.is_empty() { Vec::new() } else { self.screen.cells(&self.spaced(&speech.text)) };
+        let count = words.len();
+        let mut cells: Vec<Cell> = words
+            .into_iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let back = count - 1 - i;
+                let fresh = speech.wave.is_some() && self.theme.background.is_some() && back < 6;
+                cell.fg(if fresh { Color(ink.0 - (6 - back as u32) * 8 * 0x01_0101) } else { ink })
+            })
+            .collect();
+        cells.extend(speech.wave.map(|wave| Cell::of(wave).at(BOLD).fg(self.painter.motion.shimmer(&self.theme, count))));
+        cells.append(&mut after);
+
+        let indent = vec![Cell::default(); INPUT_COLUMN];
+        let mut line = take(cursor_y, left, cursor_x);
+        let mut i = 0;
+        while i < cells.len() {
+            // A line can break at a space, at any wide character and inside a word that is longer than the box.
+            let mut next = i + (cells[i].width as usize).max(1);
+            if !self.screen.is_ideograph(cells[i]) && !blank(&cells[i]) {
+                while next < cells.len() && !self.screen.is_ideograph(cells[next]) && !blank(&cells[next]) && next - i + INPUT_COLUMN + 1 < width {
+                    next += 1;
+                }
+            }
+            next = next.min(cells.len());
+            let word = &cells[i..next];
+            if line.len() + word.len() > width - 1 && line.len() > INPUT_COLUMN {
+                lines.push(std::mem::replace(&mut line, indent.clone()));
+            }
+            if !blank(&word[0]) || line.len() > INPUT_COLUMN || lines.is_empty() {
+                line.extend_from_slice(word);
+            }
+            i = next;
+        }
+        lines.push(line);
+
+        let visible = &lines[lines.len().saturating_sub(end - 1)..];
+        let top = start.min(end - 1 - visible.len());
+        // Pictures above the text stay where they are, so with those the box cannot grow.
+        if composer.mark > start + 1 && top != start {
+            return start;
+        }
+        // Something that cannot be repainted is in the way. The words still arrive when the key is let go.
+        let taken = |y: usize| !(start + 1..composer.mark).contains(&y) && self.screen.placed.values().any(|placed| (placed.y..placed.y + placed.rows).contains(&y));
+        if self.screen.grid.cells[top * cols..end * cols].iter().any(|cell| cell.has(LOCKED)) || (top..end).any(taken) {
+            return start;
+        }
+        for x in left..left + width {
+            self.canvas.cells[top * cols + x] = self.canvas.cells[start * cols + x];
+            for y in top + 1..end {
+                self.canvas.cells[y * cols + x] = visible.get(y - top - 1).and_then(|line| line.get(x - left)).copied().unwrap_or_default();
+            }
+        }
+        top
+    }
+
+    /// Codex now holds the words itself. Keep the part the paint has not reached yet in gray.
+    fn tint(&mut self, speech: &Speech) {
+        let Some(composer) = self.composer else { return };
+        let cols = self.canvas.cols;
+        let (x, y) = self.screen.cursor();
+        let mut rest: Vec<Cell> = self.screen.cells(&speech.text).into_iter().filter(|cell| cell.width > 0 && !cell.is(' ')).collect();
+        rest.drain(..(rest.len() as f64 * speech.lit) as usize);
+        for i in ((composer.start + 1) * cols..y * cols + x).rev() {
+            let Some(&last) = rest.last() else { return };
+            let cell = &mut self.canvas.cells[i];
+            if cell.is(' ') || cell.width == 0 || i % cols < composer.left + INPUT_COLUMN {
+                continue;
+            }
+            if cell.glyph != last.glyph {
+                return;
+            }
+            cell.fg = self.theme.palette.speech;
+            rest.pop();
+        }
+    }
+
+    /// The last answer to your last message, or nothing when it cannot be told apart from the name of a tool.
+    pub fn last_answer(&self) -> String {
+        let Some(composer) = self.composer else { return String::new() };
+        let (left, right) = (composer.left, composer.left + composer.width);
+        let row = |y: usize| Line(&self.text[y][left..right]);
+        let sent = self.painter.messages.iter().filter(|message| message.0 == left).map(|message| message.3).max().unwrap_or(0);
+        let start = (sent..composer.start).rev().find(|&y| row(y).at(0) == '•' && row(y).at(1) == ' ');
+        // The name of a tool is bold.
+        let Some(start) = start.filter(|&y| !self.screen.grid.row(y)[left + INPUT_COLUMN].has(BOLD | DIM)) else { return String::new() };
+        let rows = (start..composer.start).take_while(|&y| y == start || (row(y).starts("  ") && !row(y).is_blank()));
+        rows.map(|y| self.screen.text(&self.screen.grid.row(y)[left + INPUT_COLUMN..right])).collect::<Vec<_>>().join(" ")
+    }
+
+    /// What is typed in the box, or nothing when it is not one plain line: menus, files, pictures and long text stay with Codex.
+    pub fn typed(&self) -> Option<String> {
+        let Composer { start, mark, end, left, width, focused, cursor_x } = self.composer?;
+        let above = |y: usize| Line(&self.text[y][left..left + width]).is_blank();
+        let row = &self.screen.grid.row(start + 1)[left..left + width];
+        if !focused || mark != start + 1 || end - start != 2 || (start > 0 && !above(start - 1)) || !row[0].is('›') {
+            return None;
+        }
+        let is_empty = |cell: &Cell| cell.is(' ') || cell.has(DIM) || cell.is_star(row[0].fg);
+        let end_of_text = row.iter().rposition(|cell| cell.width > 0 && !is_empty(cell)).map_or(0, |x| x + (row[x].width as usize));
+        let shown = end_of_text.max(cursor_x.saturating_sub(left)).clamp(INPUT_COLUMN, width);
+        let cells: Vec<Cell> = row[INPUT_COLUMN..shown].iter().map(|cell| if is_empty(cell) && cell.width > 0 { Cell::default() } else { *cell }).collect();
+        let text = self.screen.text(&cells);
+        // In Vim's normal mode the same keys mean something else.
+        let is_vim = |line: &Vec<char>| ["NORMAL", "REPLACE"].iter().any(|mode| Line(line).has_word(mode));
+        let native = text.starts_with(['/', '!']) || text.contains(['@', '$', '[']) || self.text[end + 1..].iter().any(is_vim);
+        (!native).then_some(text)
+    }
+
+    /// Adds the space a spoken phrase needs next to words that are already typed.
+    pub fn spaced(&self, text: &str) -> String {
+        let (x, y) = self.screen.cursor();
+        let row = self.screen.grid.row(y);
+        let left = self.composer.map_or(0, |composer| composer.left);
+        let is_letter = |cell: &Cell| !cell.is(' ') && !cell.has(DIM) && !cell.is_star(row[left].fg);
+        let before = x > left + INPUT_COLUMN && is_letter(&row[x - 1]);
+        let after = is_letter(&row[x]);
+        format!("{}{text}{}", if before { " " } else { "" }, if after { " " } else { "" })
+    }
+
+    /// Sends only the cells that differ from what the terminal already shows.
+    /// Tells for each of our pictures whether something below it was drawn, because that can wipe it.
+    fn emit(&mut self, areas: &[Area], out: &mut Vec<u8>) -> Vec<bool> {
+        let mut touched = vec![false; areas.len()];
+        let kept: Vec<Placed> = self.screen.placed.iter().filter(|(id, _)| !self.pictures.hidden.contains(id)).map(|(_, placed)| *placed).collect();
+        let Grid { cols, rows, .. } = self.canvas;
+        let mut body: Vec<u8> = Vec::new();
+        let mut pen = Pen::default();
+        let stale = std::mem::take(&mut self.screen.stale);
+        // Some terminals keep a mark in every cell a picture has left, until something is written there.
+        let mut left: Vec<Placed> = std::mem::take(&mut self.pictures.left);
+        left.append(&mut self.screen.vanished);
+        let mut wanted = vec![false; cols];
+        for y in 0..rows {
+            let row = y * cols;
+            let mut inside = 0;
+            // Columns by which the terminal may have moved what Codex wrote behind a long character.
+            let mut moved = 0usize;
+            for (x, wanted) in wanted.iter_mut().enumerate() {
+                // Drawing below a picture would wipe it.
+                if kept.iter().any(|placed| placed.covers(x, y)) {
+                    self.canvas.cells[row + x] = self.screen.grid.cells[row + x];
+                    (*wanted, inside, moved) = (false, 0, 0);
+                    continue;
+                }
+                let source = self.screen.grid.cells[row + x];
+                let is_moved = self.enabled && moved > 0;
+                if !self.screen.written[row + x] {
+                    moved = moved.saturating_sub(1);
+                } else if source.glyph >= LONG {
+                    moved += self.screen.reach(source) - source.width as usize;
+                }
+                *wanted = self.differs(row + x, x, cols, &mut inside) || ((stale || is_moved || left.iter().any(|placed| placed.covers(x, y))) && !source.has(LOCKED));
+            }
+            for (touched, &(left, _, width, _)) in touched.iter_mut().zip(areas).filter(|(_, area)| (area.1..area.1 + area.3).contains(&y)) {
+                let (left, right) = (left.min(cols), cols.min(left + width));
+                *touched |= wanted[left..right].contains(&true) || self.screen.written[row + left..row + right].contains(&true);
+            }
+            let mut x = 0;
+            while x < cols {
+                let cell = self.canvas.cells[row + x];
+                let width = (cell.width as usize).max(1);
+                let end = cols.min(x + self.screen.reach(cell));
+                let mut next = x + 1;
+                if end > x + width {
+                    // Some terminals draw the parts of a long character next to each other, over what follows. Blanks go first, so
+                    // no part is lost there, and letters go last, so none of them is covered.
+                    next = x + width;
+                    while next < end && self.canvas.cells[row + next].is(' ') && self.canvas.cells[row + next].width == 1 {
+                        next += 1;
+                    }
+                    if wanted[x..next].contains(&true) {
+                        for i in (x + 1..next).chain([x]) {
+                            self.draw(&mut body, &mut pen, row + i);
+                        }
+                        wanted[next..end].fill(true);
+                    }
+                } else if wanted[x] {
+                    self.draw(&mut body, &mut pen, row + x);
+                }
+                x = next;
+            }
+        }
+        if pen.link != 0 {
+            body.extend_from_slice(b"\x1b]8;;\x1b\\");
+        }
+        std::mem::swap(&mut self.canvas, &mut self.shown);
+        self.screen.written.fill(false);
+        if !body.is_empty() {
+            out.extend_from_slice(b"\x1b7");
+            out.append(&mut body);
+            out.extend_from_slice(b"\x1b8");
+        }
+        touched
+    }
+
+    /// Settles what belongs in a cell and tells whether the terminal shows something else there.
+    /// `inside` counts the columns that still belong to the last wide character.
+    fn differs(&mut self, i: usize, x: usize, cols: usize, inside: &mut usize) -> bool {
+        let source = self.screen.grid.cells[i];
+        let reach = self.screen.reach(source);
+        // At the right edge there is no room for a character that may be drawn wider than its cell.
+        if source.has(LOCKED) || (reach > source.width as usize && x + reach > cols) {
+            self.canvas.cells[i] = source;
+        } else if *inside > 0 {
+            self.canvas.cells[i] = self.canvas.cells[i - 1].half();
+        } else if self.canvas.cells[i].width == 0 && source.width > 0 {
+            // The first half is gone.
+            self.canvas.cells[i] = Cell::default().bg(self.canvas.cells[i].bg);
+        }
+        let mut cell = self.canvas.cells[i];
+        *inside = if cell.width == 0 { inside.saturating_sub(1) } else { cell.width as usize - 1 };
+        let mine = cell != source;
+        if mine {
+            // Copied from another place it is drawn with a plain underline.
+            cell.at &= !LOCKED;
+            self.canvas.cells[i] = cell;
+        }
+        let written = self.screen.written[i..self.canvas.cells.len().min(i + (cell.width as usize).max(1))].contains(&true);
+        // Codex leaves old letters behind where a terminal draws such a character narrower than Codex expects. Ours clears them.
+        let ragged = self.enabled && written && cell.glyph >= LONG && cell.width > 1;
+        let differs = ragged || if mine { written || !self.painted[i] || cell != self.shown.cells[i] } else { self.painted[i] && !written };
+        // All columns of a wide character carry its color.
+        self.painted[i] = mine || (cell.width == 0 && x > 0 && self.painted[i - 1]);
+        differs && !source.has(LOCKED)
+    }
+
+    fn draw(&self, body: &mut Vec<u8>, pen: &mut Pen, i: usize) {
+        let cell = self.canvas.cells[i];
+        if cell.width == 0 || cell.has(LOCKED) {
+            return;
+        }
+        let cols = self.canvas.cols;
+        let place = format!("\x1b[{};{}H", i / cols + 1, i % cols + 1);
+        if pen.next != Some(i) || i.is_multiple_of(cols) {
+            body.extend_from_slice(place.as_bytes());
+        }
+        if pen.style.is_none_or(|style| !style.same_style(&cell)) {
+            cell.style(body);
+        }
+        if cell.link != pen.link {
+            let (params, uri) = self.screen.link(cell.link).map_or(("", ""), |(params, uri)| (params, uri));
+            body.extend_from_slice(format!("\x1b]8;{params};{uri}\x1b\\").as_bytes());
+        }
+        match self.screen.glyph(cell.glyph) {
+            Some(text) => {
+                // Terminals disagree about the width of these. Clear their columns first, then none can keep something old.
+                if cell.width > 1 {
+                    body.resize(body.len() + cell.width as usize, b' ');
+                    body.extend_from_slice(place.as_bytes());
+                }
+                body.extend_from_slice(text.as_bytes());
+            }
+            None => body.extend_from_slice(char::from_u32(cell.glyph).unwrap_or(' ').encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+        // After anything but plain letters and lines, say where to go on. Terminals disagree about the width of symbols.
+        let sure = char::from_u32(cell.glyph).is_some_and(|ch| ch.is_ascii() || ch.is_alphabetic() || matches!(ch, '\u{2500}'..='\u{259f}'));
+        let next = (cell.width == 1 && sure).then_some(i + 1);
+        *pen = Pen { next, style: Some(cell), link: cell.link };
+    }
+}
+
+#[derive(Default)]
+struct Pen {
+    next: Option<usize>,
+    style: Option<Cell>,
+    link: u16,
+}
+
+/// Long names of branches end in dots.
+fn shortened(text: &str) -> String {
+    let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    if text.chars().count() > LONGEST_FACT { text.chars().take(LONGEST_FACT - 1).chain(['…']).collect() } else { text }
+}
+
+/// `2424/2727/2e2e`, as terminals answer it.
+fn terminal_color(bytes: &[u8]) -> Option<Color> {
+    let end = bytes.iter().position(|byte| !byte.is_ascii_hexdigit() && *byte != b'/')?;
+    let text = std::str::from_utf8(&bytes[..end]).ok()?;
+    let parts: Vec<u32> = text.split('/').map(|part| u32::from_str_radix(part.get(..2).unwrap_or(part), 16).ok()).collect::<Option<_>>()?;
+    let [r, g, b] = parts[..] else { return None };
+    Some(Color::rgb(r << 16 | g << 8 | b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DARK: &[u8] = b"\x1b]11;rgb:2424/2727/2e2e\x1b\\\x1b]10;rgb:ffff/ffff/ffff\x1b\\";
+    /// Pieces of real Codex screens, in an order Codex would never use.
+    const PIECES: [&str; 53] = [
+        "\x1b[?2026h",
+        "\x1b[?2026l",
+        "\x1b[?25h",
+        "\x1b[?25l",
+        "\x1b[0m",
+        "\x1b[1m",
+        "\x1b[2m",
+        "\x1b[7m",
+        "\x1b[4:3m",
+        "\x1b[32m",
+        "\x1b[31m",
+        "\x1b[48;2;62;64;71m",
+        "\x1b[48;2;71;73;79m",
+        "\x1b[48;2;99;168;248m",
+        "\x1b[48;2;33;58;43m",
+        "\x1b[38;2;166;227;161m",
+        "\x1b[K",
+        "\x1b[2J",
+        "\x1b[3L",
+        "\x1b[2M",
+        "\x1b[2S",
+        "\x1b[T",
+        "› ",
+        "• ",
+        "• Edited a.rs (+1 -1)",
+        "• Ran ls",
+        "• Working (3s • esc to interrupt)",
+        "  Worked for 4s • 1:21 PM",
+        "  $ rm -rf x",
+        "› 1. Yes, proceed (y)",
+        "  >_ OpenAI Codex (v1.0)",
+        "\x1b[?1049l",
+        "\x1b[?1049h",
+        "\x1b7",
+        "\x1b8",
+        "\x1b_Ga=T,t=d,f=100,c=6,r=3,q=2,i=7,m=0,C=1;AAAA\x1b\\",
+        "\x1b_Ga=T,t=d,f=100,c=9,r=2,q=2,i=8,m=1,C=1;AAAA\x1b\\\x1b_Gm=0,q=2;BBBB\x1b\\",
+        "\x1b_Ga=d,d=i,i=7,q=2;\x1b\\\x1b_Ga=p,i=7,c=6,r=3,C=1,q=2;\x1b\\",
+        "\x1b_Ga=d,d=I,i=7,q=2;\x1b\\",
+        "\x1b_Ga=d,d=I,i=8,q=2;\x1b\\",
+        "    ▸ 4 tool calls · Running ls",
+        "$ ls",
+        "✓ • 5ms",
+        "  └ ",
+        "│",
+        "   1 +one",
+        "🙏",
+        "你好",
+        "हिन्दी",
+        "👩\u{200d}👩\u{200d}👧",
+        "\r\n",
+        "Would you like to?",
+        "                                                                        ",
+    ];
+
+    /// A whole screen the way Codex draws it, at work or not.
+    fn scene(cols: usize, rows: usize, top: usize, working: bool) -> String {
+        let row = |y: usize, text: &str| format!("\x1b[{};1H\x1b[0m\x1b[K{text}", y + 1);
+        let work = if working { "\x1b[1m•\x1b[22m Working \x1b[2m(3s • esc to interrupt)" } else { "" };
+        let base = rows.saturating_sub(5);
+        let blank = " ".repeat(cols);
+        let edge = format!("\x1b[48;2;62;64;71m{blank}");
+        [
+            "\x1b[?2026h\x1b[?25l\x1b[2J".into(),
+            row(top, "  \x1b[36m>_ \x1b[39;1mOpenAI Codex\x1b[22;2m (v0.180.0)"),
+            row(top + 1, "\x1b[2m     ~/work"),
+            row(base.saturating_sub(2), work),
+            row(base, &edge),
+            row(base + 1, &format!("{edge}\r\x1b[1m›")),
+            row(base + 2, &edge),
+            row(base + 3, "  \x1b[2m? for shortcuts"),
+            format!("\x1b[{};3H\x1b[?25h\x1b[?2026l", base + 2),
+        ]
+        .concat()
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % sides
+        }
+    }
+
+    /// Whatever arrives, in any window: nothing breaks, Codex's bytes pass and nothing of ours stays behind.
+    #[test]
+    fn survives_anything() {
+        // More with SEEDS=1500..50000
+        let seeds = std::env::var("SEEDS").unwrap_or("0..1500".into());
+        let (from, to) = seeds.split_once("..").unwrap();
+        let mut drawn = 0;
+        for seed in from.parse().unwrap()..to.parse().unwrap() {
+            let mut dice = Dice(seed);
+            let (cols, rows) = if seed % 3 == 0 { (1 + dice.roll(30), 1 + dice.roll(8)) } else { (20 + dice.roll(120), 4 + dice.roll(50)) };
+            let mut skin = Skin::new(cols, rows, "");
+            if seed % 4 > 0 {
+                skin.learn(DARK);
+            }
+            skin.painter.pictures = seed % 2 == 0;
+            skin.painter.hud = seed % 4 == 0;
+            skin.pictures.cell = (2.0, 4.0);
+            let mut codex = b"\x1b[?1049h".to_vec();
+            let mut out = Vec::new();
+            let mut now = 1_000_000;
+            // A second terminal that only sees what leaves this program.
+            let (mut mirror, mut seen) = (Screen::new(cols, rows), 0);
+            skin.feed(&codex.clone(), now, &mut out);
+            let (mut wide, mut tall) = (cols, rows);
+            for _ in 0..200 {
+                now += dice.roll(60) as i64;
+                let mut piece = PIECES[dice.roll(PIECES.len())].to_string();
+                // Half of the sessions have whole screens and our pictures. There a letter group is never cut in two, as in Codex.
+                let whole = seed % 2 == 0 && dice.roll(12) == 0;
+                if seed % 2 == 0 && piece.starts_with('ह') {
+                    continue;
+                }
+                if whole {
+                    piece = scene(wide, tall, dice.roll(4), dice.roll(3) > 0);
+                }
+                if piece == "\x1b8" && !skin.screen.cursor_saved {
+                    continue;
+                }
+                if !whole && dice.roll(3) == 0 {
+                    piece = format!("\x1b[{};{}H{piece}", 1 + dice.roll(tall + 2), 1 + dice.roll(wide + 2));
+                }
+                match dice.roll(60) {
+                    0 => {
+                        (wide, tall) = (1 + dice.roll(90), 1 + dice.roll(40));
+                        mirror.feed(&out[seen..]);
+                        seen = out.len();
+                        skin.resize(wide, tall);
+                        mirror.resize(wide, tall);
+                        // Codex clears the screen after a resize.
+                        codex.extend_from_slice(b"\x1b[2J");
+                        skin.feed(b"\x1b[2J", now, &mut out);
+                    }
+                    1 => {
+                        skin.speech = Some(Speech {
+                            text: "some gray हिन्दी words 你好世界 that 👩\u{200d}💻 are long enough to wrap".into(), wave: Some('▃'), ..Speech::default()
+                        })
+                    }
+                    2 => skin.speech = Some(Speech { text: "words".into(), lit: 0.5, sent: Some((1, 1, None)), ..Speech::default() }),
+                    3 => skin.speech = None,
+                    5 => skin.notice(b"x", now),
+                    4 => skin.note = Some("listening".into()),
+                    _ => {}
+                }
+                let bytes = piece.as_bytes();
+                let cut = dice.roll(bytes.len() + 1);
+                for part in [&bytes[..cut], &bytes[cut..]] {
+                    skin.feed(part, now, &mut out);
+                }
+                codex.extend_from_slice(bytes);
+                skin.repaint(now, &mut out);
+                skin.typed();
+                assert!(skin.enabled, "seed {seed}: the look broke at {wide}x{tall} on {piece:?}");
+                mirror.feed(&out[seen..]);
+                seen = out.len();
+                // A terminal forgets the pictures of a screen that it leaves.
+                if !mirror.alternate {
+                    mirror.placed.retain(|id, _| !crate::stage::IDS.contains(id));
+                }
+                let settled = skin.screen.alternate && !skin.screen.in_frame && !skin.screen.cursor_saved && skin.screen.at_rest() && !skin.is_holding();
+                if settled && let Some(i) = first_difference(&skin, &mirror) {
+                    panic!("seed {seed}: {wide}x{tall} cell {},{} is {:?} but should be {:?} after {piece:?}", i % wide, i / wide, mirror.grid.cells[i], skin.shown.cells[i]);
+                }
+                if settled {
+                    let ours = |id: &u32| mirror.placed.get(id).map(|placed| (placed.x, placed.y, placed.cols, placed.rows));
+                    assert_eq!(crate::stage::IDS.each_ref().map(ours), skin.stage.areas(), "seed {seed}: pictures at {wide}x{tall} after {piece:?}");
+                    drawn += skin.stage.areas().iter().flatten().count();
+                }
+            }
+            skin.flush(&mut out);
+            // Take our paint out again: what is left must be exactly what Codex sent.
+            assert!(contains_in_order(&out, &codex), "seed {seed}: bytes of Codex were lost");
+        }
+        assert!(drawn > 100, "our pictures were hardly ever there: {drawn}");
+    }
+
+    fn first_difference(skin: &Skin, mirror: &Screen) -> Option<usize> {
+        let text = |screen: &Screen, cell: Cell| screen.glyph(cell.glyph).map_or_else(|| char::from_u32(cell.glyph).unwrap().to_string(), str::to_string);
+        (0..skin.shown.cells.len()).find(|&i| {
+            // What is below a picture cannot be seen. It is drawn again when the picture goes.
+            if skin.screen.placed.values().any(|placed| placed.covers(i % skin.shown.cols, i / skin.shown.cols)) {
+                return false;
+            }
+            let (is, should) = (mirror.grid.cells[i], skin.shown.cells[i]);
+            is.width != should.width || (is.width > 0 && !is.same_style(&should)) || text(mirror, is) != text(&skin.screen, should)
+        })
+    }
+
+    fn contains_in_order(out: &[u8], codex: &[u8]) -> bool {
+        let mut rest = out.iter();
+        codex.iter().all(|byte| rest.any(|other| other == byte))
+    }
+
+    /// Paints rows the way Codex sends them, each with its row number, and returns the text and cells that come out.
+    fn paint(cols: usize, rows: usize, lines: &[(usize, &str)]) -> (Skin, Vec<String>) {
+        let mut skin = Skin::new(cols, rows, "");
+        skin.painter.motion.still = true;
+        skin.learn(DARK);
+        let body: String = lines.iter().map(|(y, line)| format!("\x1b[{};1H\x1b[0m{line}", y + 1)).collect();
+        skin.feed(format!("\x1b[?1049h\x1b[?2026h{body}\x1b[?2026l").as_bytes(), 1_000_000, &mut Vec::new());
+        let text = (0..rows).map(|y| skin.shown.row(y).iter().map(Cell::column).collect::<String>().trim_end().to_string()).collect();
+        (skin, text)
+    }
+
+    const CODE: &str = "\x1b[38;2;166;227;161m";
+    const BOX: &str = "\x1b[48;2;62;64;71m";
+
+    #[test]
+    fn code_is_not_prose() {
+        let (skin, text) = paint(60, 6, &[(0, &format!("  {CODE}> db.users.find()")), (2, &format!("  {CODE}# rm -rf build"))]);
+        assert_eq!(text[0], "  > db.users.find()");
+        assert_eq!(text[2], "  # rm -rf build");
+        assert_eq!(skin.shown.row(2)[2].fg, Color::rgb(0xa6e3a1));
+        let (_, text) = paint(60, 6, &[(0, &format!("{CODE}  > a quote"))]);
+        assert_eq!(text[0], "  ▎ a quote");
+    }
+
+    #[test]
+    fn dots_in_commands_stay() {
+        let (_, text) = paint(
+            70,
+            6,
+            &[
+                (0, "\x1b[31m✗ \x1b[0mYou did not approve codex to run printf '• done'"),
+                (1, "\x1b[32m✓\x1b[0m built in 1.20s • 4 modules"),
+                (2, "\x1b[1;32m✓\x1b[0;2m • 12ms"),
+                (3, "\x1b[1;31m✗\x1b[0m (12)\x1b[2m • 5ms"),
+            ],
+        );
+        assert_eq!(text[0], "✗ You did not approve codex to run printf '• done'");
+        assert_eq!(text[1], "✓ built in 1.20s • 4 modules");
+        assert_eq!(text[2], "✓ · 12ms");
+        assert_eq!(text[3], "✗ (12) · 5ms");
+    }
+
+    #[test]
+    fn thoughts_stay_as_they_are() {
+        let boxed = format!("{BOX}{}", " ".repeat(60));
+        let prompt = format!("{BOX}› {}", " ".repeat(58));
+        let input = [(6, &*boxed), (7, &*prompt), (8, &*boxed)];
+        let (_, text) = paint(60, 10, &[&[(0, "  \x1b[2;3mWorked for 3s"), (1, "\x1b[2m• \x1b[2;3mWaited for it (30s)")][..], &input].concat());
+        assert_eq!(text[0], "  Worked for 3s");
+        assert_eq!(text[1], "● Waited for it (30s)");
+        let (_, text) = paint(60, 10, &[&[(0, "\x1b[2m  Worked for 3s"), (1, "\x1b[1m• \x1b[0mWaited \x1b[2m(30s)")][..], &input].concat());
+        assert!(text[0].starts_with("☾ ") && text[0].ends_with(" for 3s"), "{}", text[0]);
+        assert!(!text[1].starts_with(['●', '•']), "{}", text[1]);
+    }
+
+    /// The dashes show where the command ends. They must never cut through it.
+    #[test]
+    fn a_list_inside_a_command() {
+        let row = |text: &str| format!("{BOX}{text}{}", " ".repeat(60 - text.len()));
+        let lines = [
+            "",
+            "  Would you like to run this command?",
+            "",
+            "  $ cat > PLAN.md <<'EOF'",
+            "  # Plan",
+            "",
+            "  1. Delete the old data",
+            "  2. rm -rf ./data",
+            "  EOF",
+            "",
+            "  1. Yes, proceed (y)",
+            "  2. No (esc)",
+            "",
+        ];
+        let rows: Vec<String> = lines.iter().map(|line| row(line)).collect();
+        // The color of the box is learned from the input box, like in a real session.
+        let prompt = format!("{BOX}› {}", " ".repeat(58));
+        let mut skin = Skin::new(60, 16, "");
+        skin.painter.motion.still = true;
+        skin.learn(DARK);
+        let screen = |rows: &[String], first: usize| rows.iter().enumerate().map(|(y, row)| format!("\x1b[{};1H\x1b[0m{row}", first + y)).collect::<String>();
+        let boxed = [row(""), prompt, row("")];
+        skin.feed(format!("\x1b[?1049h\x1b[?2026h{}\x1b[14;3H\x1b[?25h\x1b[?2026l", screen(&boxed, 13)).as_bytes(), 1_000_000, &mut Vec::new());
+        assert!(skin.composer.is_some());
+        skin.feed(format!("\x1b[?2026h\x1b[2J{}\x1b[?25l\x1b[?2026l", screen(&rows, 2)).as_bytes(), 1_000_100, &mut Vec::new());
+        let text: Vec<String> = (0..16).map(|y| skin.shown.row(y).iter().map(Cell::column).collect::<String>().trim_end().to_string()).collect();
+        let dashed: Vec<usize> = (0..16).filter(|&y| text[y].starts_with('╌')).collect();
+        assert_eq!(dashed, [3, 10], "{text:#?}");
+    }
+
+    #[test]
+    fn any_folder_name() {
+        for (folder, end) in [("/Users/me/café/नमस्ते", "नमस्ते"), ("/Users/me/项目/网站", "网站"), ("/a/long/path/that/does/not/fit/in/the/window/project", "/window/project")]
+        {
+            let (skin, _) = paint(60, 6, &[(0, "  \x1b[36m>_ \x1b[1mOpenAI Codex\x1b[0;2m (v1.0)"), (1, &format!("\x1b[2m     {folder}"))]);
+            let row: String = skin
+                .shown
+                .row(2)
+                .iter()
+                .filter(|cell| cell.width > 0)
+                .map(|cell| skin.screen.glyph(cell.glyph).map_or_else(|| cell.column().to_string(), str::to_string))
+                .collect();
+            assert!(row.trim_end().ends_with(end), "{row}");
+        }
+    }
+
+    #[test]
+    fn tools_keep_their_colors() {
+        let (skin, _) = paint(60, 6, &[(0, "    \x1b[2;33m▸ Running script 12"), (2, "\x1b[2m  └ first"), (3, "\x1b[2m    ▸ 12 warnings"), (5, "    \x1b[2m▸ 3 tool calls")]);
+        assert_eq!(skin.shown.row(0)[4], skin.screen.grid.row(0)[4]);
+        assert_eq!(skin.shown.row(3)[4], skin.screen.grid.row(3)[4]);
+        assert!(skin.shown.row(5)[6].has(BOLD));
+    }
+
+    /// Codex gives every one of these two columns and says where to go on. So must every redraw.
+    #[test]
+    fn long_emoji_stay_whole() {
+        let mut skin = Skin::new(40, 4, "");
+        skin.learn(DARK);
+        for (x, emoji) in ["⚠\u{fe0f}", "👩\u{200d}💻", "1\u{fe0f}\u{20e3}", "🇮🇳", "👍🏽"].iter().enumerate() {
+            skin.feed(format!("\x1b[?1049h\x1b[{};1H\x1b[2m• \x1b[0m{emoji}\x1b[{};5H ok", x % 4 + 1, x % 4 + 1).as_bytes(), 0, &mut Vec::new());
+            let row = skin.screen.grid.row(x % 4);
+            assert_eq!((row[2].width, row[3].width, row[5].column()), (2, 0, 'o'), "{emoji}");
+            assert_eq!(skin.screen.glyph(row[2].glyph), Some(*emoji));
+        }
+    }
+
+    /// Codex gives the end of हिन्दी three columns, and what was below them stays in none of them.
+    #[test]
+    fn drafts_in_any_script() {
+        for draft in ["हिन्दी", "你好 world", "👩\u{200d}💻 ok", "é e\u{301}", "plain  text"] {
+            let line = |text: &str| format!("{BOX}{}\x1b[{{}};1H{BOX}{text}", " ".repeat(60));
+            let mut skin = Skin::new(60, 10, "");
+            skin.learn(DARK);
+            let rows: String = ["", "› \x1b[2mAsk Codex to do anything", ""]
+                .iter()
+                .enumerate()
+                .map(|(y, text)| format!("\x1b[{};1H{}", y + 5, line(text).replace("{}", &(y + 5).to_string())))
+                .collect();
+            skin.feed(format!("\x1b[?1049h\x1b[?2026h{rows}\x1b[6;3H\x1b[?25h\x1b[?2026l").as_bytes(), 0, &mut Vec::new());
+            assert_eq!(skin.typed().as_deref(), Some(""));
+            let mut typed = format!("\x1b[?2026h\x1b[6;3H\x1b[0m{BOX}");
+            let mut x = 3;
+            for cell in skin.screen.cells(draft) {
+                let start = x;
+                x += usize::from(cell.width > 0) * cell.width as usize;
+                if cell.width > 0 {
+                    typed += &format!("\x1b[6;{start}H{}", skin.screen.text(&[cell]));
+                }
+            }
+            typed += &format!("\x1b[6;{x}H{}\x1b[6;{x}H\x1b[?2026l", " ".repeat(61 - x));
+            skin.feed(typed.as_bytes(), 0, &mut Vec::new());
+            assert_eq!(skin.typed().as_deref(), Some(draft));
+            assert_eq!(skin.screen.text(&skin.shown.row(5)[2..]).trim_end(), draft);
+        }
+    }
+
+    /// An input box with one attached picture, the way Codex draws it.
+    fn with_picture(file: &std::path::Path) -> (Skin, Vec<u8>) {
+        let (cols, rows) = (80, 24);
+        let mut skin = Skin::new(cols, rows, "");
+        skin.painter.motion.still = true;
+        skin.learn(DARK);
+        skin.pictures.pasted(vec![file.into()], 1_000_000);
+        let boxed = |y: usize, text: &str| format!("\x1b[{y};1H\x1b[0m{BOX}{}\x1b[{y};1H{text}", " ".repeat(80));
+        let lines = ["", "", "", "", "", "› \x1b[36m[Image #1]\x1b[39m fix it", ""];
+        let body: String = lines.iter().enumerate().map(|(i, line)| boxed(16 + i, line)).collect();
+        let picture = "\x1b7\x1b[17;3H\x1b_Ga=T,t=d,f=100,c=6,r=3,q=2,i=49408,m=0,C=1;AAAA\x1b\\\x1b8";
+        let mut out = Vec::new();
+        skin.feed(format!("\x1b[?1049h\x1b[?1000h\x1b[?2026h{body}{picture}\x1b[21;20H\x1b[?25h\x1b[?2026l").as_bytes(), 1_000_000, &mut out);
+        (skin, out)
+    }
+
+    fn row(skin: &Skin, y: usize) -> String {
+        skin.shown.row(y).iter().map(Cell::column).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn attached_pictures() {
+        let file = std::env::temp_dir().join(format!("moonstone view {}.png", std::process::id()));
+        // One dark dot.
+        let dot = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 144, 0, 0, 0, 200, 8, 2, 0, 0, 0];
+        std::fs::write(&file, dot).unwrap();
+        let (mut skin, mut out) = with_picture(&file);
+        // The box keeps its look, and every thumbnail has a cross and a link.
+        assert!(row(&skin, 15).starts_with("────") && row(&skin, 21).starts_with("────"));
+        assert_eq!((row(&skin, 16).as_str(), row(&skin, 19).as_str()), ("        ×", "   view"));
+        assert!(row(&skin, 20).starts_with("❯ [Image #1] fix it"));
+        // Nothing is drawn where the picture is, because that would wipe it.
+        let mut mirror = Screen::new(80, 24);
+        mirror.feed(&out);
+        assert_eq!(mirror.placed.len(), 1);
+        out.clear();
+        let click = |x: usize, y: usize| format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", x + 1, y + 1, x + 1, y + 1).into_bytes();
+        // Other clicks and keys go through.
+        assert_eq!(skin.pictures.handle(&click(40, 5), 1_000_100).0, click(40, 5));
+        assert_eq!(skin.pictures.handle(b"abc", 1_000_100).0, b"abc");
+        // A click opens it, Esc closes it, and Codex hears of neither.
+        assert_eq!(skin.pictures.handle(&click(4, 17), 1_000_200), (Vec::new(), true));
+        for step in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            skin.repaint(1_000_300 + step * 30, &mut out);
+            if row(&skin, 0).contains(".png") || (0..24).any(|y| row(&skin, y).contains("esc close")) {
+                break;
+            }
+        }
+        assert!((0..24).any(|y| row(&skin, y).contains("moonstone view")), "{:#?}", (0..24).map(|y| row(&skin, y)).collect::<Vec<_>>());
+        assert!((0..24).any(|y| row(&skin, y).contains("400 × 200")) && out.windows(10).any(|part| part == b"i=18360195"));
+        assert_eq!(skin.pictures.handle(b"\x1b", 1_010_000), (Vec::new(), true));
+        skin.repaint(1_010_100, &mut out);
+        assert!(!(0..24).any(|y| row(&skin, y).contains("esc close")));
+        assert!(row(&skin, 20).starts_with("❯ [Image #1] fix it"));
+        // A question from Codex always comes to the front.
+        skin.pictures.handle(&click(4, 17), 1_020_000);
+        skin.feed(b"\x1b[?2026h\x1b[2J\x1b[?25l\x1b[3;3HWould you like to run this?\x1b[?2026l", 1_020_100, &mut out);
+        assert!(!skin.pictures.is_open());
+        // The cross clicks in front of the mark, presses Delete and goes back.
+        let (mut skin, _) = with_picture(&file);
+        let sent = skin.pictures.handle(&click(8, 16), 2_000_000).0;
+        assert_eq!(String::from_utf8_lossy(&sent).replace('\x1b', "^"), "^[<0;3;21M^[<0;3;21m^[3~^[<0;10;21M^[<0;10;21m");
+        assert!(skin.pictures.handle(&click(8, 16), 2_000_100).0.is_empty(), "a double click removes one");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    /// Light turns to dark and back while Codex keeps drawing for the colors it started with.
+    #[test]
+    fn follows_the_background() {
+        let light = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b]10;rgb:1414/1414/1414\x1b\\";
+        let screen = format!("\x1b[?1049h\x1b[?2026h\x1b[1;1H\x1b[48;2;33;58;43m{}\x1b[0m\x1b[2;1H• \x1b[38;2;205;214;244mcode\x1b[0m\x1b[?2026l", " ".repeat(60));
+        let mut skin = Skin::new(60, 6, "");
+        skin.learn(DARK);
+        skin.feed(screen.as_bytes(), 0, &mut Vec::new());
+        let code = |skin: &Skin| skin.shown.row(1)[2].fg;
+        assert!(!skin.theme.is_turned() && code(&skin).is_light());
+        for answer in keys::parts(light) {
+            assert!(!skin.color(answer), "Codex did not ask, so it must not hear it");
+        }
+        skin.repaint(100, &mut Vec::new());
+        assert!(skin.theme.is_turned() && !code(&skin).is_light());
+        assert!(skin.shown.row(0)[5].bg.is_light());
+        for answer in keys::parts(DARK) {
+            skin.color(answer);
+        }
+        skin.repaint(200, &mut Vec::new());
+        assert!(!skin.theme.is_turned() && code(&skin).is_light());
+    }
+
+    /// A session at work with our pictures, and the text of more rows in the chat.
+    fn at_work(chat: &[(usize, &str)], working: bool) -> Skin {
+        let mut skin = Skin::new(80, 30, "");
+        skin.learn(DARK);
+        skin.painter.pictures = true;
+        skin.pictures.cell = (2.0, 4.0);
+        let rows: String = chat.iter().map(|(y, text)| format!("\x1b[{};1H\x1b[0m{text}", y + 1)).collect();
+        let screen = scene(80, 30, 1, working).replace("\x1b[?2026l", &format!("{rows}\x1b[27;3H\x1b[?2026l"));
+        for time in [1_000_000, 1_002_000] {
+            skin.feed(format!("\x1b[?1049h{screen}").as_bytes(), time, &mut Vec::new());
+        }
+        skin
+    }
+
+    fn count(out: &[u8], what: &str) -> usize {
+        String::from_utf8_lossy(out).matches(what).count()
+    }
+
+    #[test]
+    fn pictures_go_when_something_breaks() {
+        let mut skin = at_work(&[], true);
+        assert!(skin.stage.areas()[..2].iter().all(Option::is_some));
+        (skin.lost, skin.enabled) = (true, false);
+        let mut out = Vec::new();
+        skin.repaint(1_002_050, &mut out);
+        assert!(out.is_empty(), "nobody knows whether Codex is in the middle of something");
+        skin.feed(b"\x1b[?2026h\x1b[?2026l", 1_002_100, &mut out);
+        assert_eq!((count(&out, "a=d,d=I"), skin.stage.areas()), (stage::ACTORS, [None; 4]));
+    }
+
+    #[test]
+    fn pictures_never_cover_spoken_words() {
+        let mut skin = at_work(&[], true);
+        skin.speech = Some(Speech { text: "many spoken words ".repeat(12), wave: Some('▃'), ..Speech::default() });
+        skin.repaint(1_002_033, &mut Vec::new());
+        assert!(skin.stage.areas()[0].is_some() && skin.stage.areas()[1].is_none(), "{:?}", skin.stage.areas());
+        skin.speech = Some(Speech { text: "many spoken words ".repeat(110), wave: Some('▃'), ..Speech::default() });
+        skin.repaint(1_002_066, &mut Vec::new());
+        assert_eq!(skin.stage.areas(), [None; 4]);
+    }
+
+    #[test]
+    fn a_turn_ends_when_the_title_says_so() {
+        // Loading at the start has a spinner as well. It is not a turn.
+        let mut skin = at_work(&[], false);
+        let mut show = |title: &str, working: bool, time: i64| {
+            skin.feed(format!("\x1b]0;{title}\x07{}", scene(80, 30, 1, working)).as_bytes(), time, &mut Vec::new());
+            skin.painter.motion.is_busy()
+        };
+        assert!(!show("⠋ work", false, 1_003_000));
+        assert!(show("⠙ fix it | work", true, 1_004_000));
+        assert!(show("⠹ fix it | work", false, 1_005_000), "the answer arrives");
+        assert!(!show("fix it | work", false, 1_006_000));
+    }
+
+    #[test]
+    fn a_tool_server_can_ask_too() {
+        let form = |title: &str, first: &str| {
+            let mut skin = at_work(&[], true);
+            let row = |y: usize, text: &str| format!("\x1b[{y};1H{BOX}{}\r{BOX}{text}", " ".repeat(80));
+            let view = [row(20, ""), row(21, first), row(22, "  Pick one"), row(23, "  › 1. Allow"), row(24, "    2. Cancel"), row(25, "")].concat();
+            skin.feed(format!("{title}\x1b[?2026h\x1b[0m\x1b[20;1H\x1b[J{view}\x1b[?25l\x1b[?2026l").as_bytes(), 1_003_000, &mut Vec::new());
+            skin.painter.needs_you
+        };
+        assert!(form("", "  Field 1/1") && form("\x1b]0;[ ! ] Action Required | work\x07", "  Something new"));
+        assert!(!form("\x1b]0;⠋ work\x07", "  Select a model"));
+    }
+
+    /// An empty chat in a window of this size, for as long as the reactor needs to start.
+    fn new_chat(cols: usize, rows: usize, change: impl Fn(&mut Skin)) -> Skin {
+        let mut skin = Skin::new(cols, rows, "");
+        skin.learn(DARK);
+        (skin.painter.pictures, skin.painter.hud) = (true, true);
+        skin.stage.name = "jelly";
+        skin.pictures.cell = (2.0, 4.0);
+        change(&mut skin);
+        skin.feed(format!("\x1b[?1049h{}", scene(cols, rows, 1, false)).as_bytes(), 1_000_000, &mut Vec::new());
+        for i in 0..400 {
+            if i > 60 && !skin.is_moving(1_000_000 + i * 33) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            skin.repaint(1_000_000 + i * 33, &mut Vec::new());
+        }
+        skin
+    }
+
+    #[test]
+    fn the_reactor_stands_in_an_empty_chat_and_rests() {
+        let mut skin = new_chat(160, 50, |_| {});
+        let (x, y, cols, rows) = skin.stage.areas()[3].expect("a place for it");
+        assert_eq!((x, y, cols, rows), (56, 13, 48, 24));
+        let text = |skin: &Skin, y: usize| skin.shown.row(y).iter().map(Cell::column).collect::<String>();
+        assert!(text(&skin, y + 6).contains("MODEL") && text(&skin, y + 7).contains("──────•") && text(&skin, y + 15).contains("VOICE"));
+        let mut out = Vec::new();
+        skin.repaint(1_100_000, &mut out);
+        assert!(out.is_empty(), "{} bytes while it rests", out.len());
+        // Your first message ends it, and nothing of it stays.
+        skin.feed(scene(160, 50, 1, true).replace("\x1b[?2026l", "\x1b[7;1H\x1b[48;2;71;73;79m\x1b[1m› go\x1b[K\x1b[?2026l").as_bytes(), 1_100_100, &mut out);
+        assert_eq!(skin.stage.areas()[3], None);
+        assert!((10..40).all(|y| text(&skin, y).trim().is_empty()));
+    }
+
+    #[test]
+    fn the_reactor_never_covers_anything() {
+        let is_there = |skin: Skin| skin.stage.areas()[3].is_some();
+        assert!(!is_there(new_chat(160, 26, |_| {})), "too low");
+        assert!(!is_there(new_chat(44, 50, |_| {})), "too narrow");
+        assert!(!is_there(new_chat(160, 50, |skin| skin.painter.hud = false)));
+        assert!(!is_there(new_chat(160, 50, |skin| skin.painter.pictures = false)));
+        let mut skin = new_chat(160, 50, |_| {});
+        skin.feed(b"\x1b[?2026h\x1b[20;5H\x1b[0mA note from Codex\x1b[45;3H\x1b[?2026l", 1_100_000, &mut Vec::new());
+        assert!(skin.stage.areas()[3].is_none() && skin.shown.row(19)[4].is('A'));
+    }
+
+    #[test]
+    fn a_new_chat_is_one_without_words() {
+        // The size of the window, what stands below the header, and what is drawn last.
+        let show = |rows: &[(usize, &str)]| {
+            let mut skin = new_chat(160, 50, |_| {});
+            let text: String = rows.iter().map(|(y, text)| format!("\x1b[{};1H\x1b[0m{text}", y + 1)).collect();
+            skin.feed(scene(160, 50, 1, false).replace("\x1b[?2026l", &format!("{text}\x1b[47;3H\x1b[?2026l")).as_bytes(), 1_200_000, &mut Vec::new());
+            skin
+        };
+        let warned = show(&[(4, "\x1b[33m⚠ A tool server did not start"), (5, "  and here is more about it"), (6, "  Tip: write less"), (25, "      ⣀⣤⣶⣿")]);
+        assert!(warned.stage.areas()[3].is_some());
+        assert!(warned.shown.row(25).iter().all(|cell| cell.is(' ')), "the logo is gone");
+        // The model may draw with the same dots.
+        let answer = show(&[(4, "\x1b[2m•\x1b[0m The load of today:"), (6, "  ⣀⣤⣶⣿⣿⣶⣤⣀")]);
+        assert!(answer.stage.areas()[3].is_none() && answer.shown.row(6)[2].is('⣀'));
+    }
+
+    #[test]
+    fn pictures_at_rest_take_new_colors() {
+        let mut skin = new_chat(160, 50, |_| {});
+        let mut out = Vec::new();
+        for answer in [&b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\"[..], b"\x1b]10;rgb:1414/1414/1414\x1b\\"] {
+            skin.screen.asked = 1;
+            skin.color(answer);
+        }
+        for i in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            skin.repaint(1_200_000 + i * 33, &mut out);
+        }
+        for id in [stage::IDS[0], stage::IDS[3]] {
+            assert!(count(&out, &format!("a=T,t=d,f=100,i={id},")) > 0, "{id} kept its old colors");
+        }
+        out.clear();
+        skin.repaint(1_300_000, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_reactor_comes_without_motion_too() {
+        let skin = new_chat(160, 50, |skin| skin.painter.motion.still = true);
+        assert!(skin.stage.areas()[3].is_some() && !skin.is_moving(1_200_000));
+    }
+
+    #[test]
+    fn a_question_right_after_a_key_opens_its_eyes() {
+        let mut skin = at_work(&[], true);
+        skin.notice(b"x", 1_002_900);
+        let row = |y: usize, text: &str| format!("\x1b[{y};1H{BOX}{}\r{BOX}{text}", " ".repeat(80));
+        let view = [row(20, ""), row(21, "  Field 1/1"), row(22, "  Go on?"), row(23, "  › 1. Allow"), row(24, "    2. Cancel"), row(25, "")].concat();
+        let mut out = Vec::new();
+        skin.feed(format!("\x1b[?2026h\x1b[0m\x1b[20;1H\x1b[J{view}\x1b[?25l\x1b[?2026l").as_bytes(), 1_003_000, &mut out);
+        // Codex draws nothing more. Our own frames have to bring the rest.
+        let mut time = 1_003_000;
+        while skin.is_moving(time) {
+            time += 33;
+            skin.repaint(time, &mut out);
+        }
+        let Some(shown) = skin.stage.shown[0] else { panic!("no companion") };
+        assert!(matches!(shown.look, stage::Look::Companion(pose) if pose.eyes == crate::sprite::Eyes::Wide), "{shown:?}");
+    }
+
+    #[test]
+    fn letters_behind_a_long_one_are_put_in_place() {
+        // Many terminals give this group two columns where Codex counts one, and the rest of the row moves.
+        let mut skin = at_work(&[], false);
+        let mut out = Vec::new();
+        skin.feed("\x1b[?2026h\x1b[11;3H\x1b[0mநண்பா ab\x1b[?2026l".as_bytes(), 1_003_000, &mut out);
+        let all = String::from_utf8_lossy(&out).into_owned();
+        let ours = &all[all.find("ab").unwrap() + 2..];
+        assert!(ours.contains("ab"), "{ours:?}");
+        out.clear();
+        skin.repaint(1_003_033, &mut out);
+        assert!(out.is_empty(), "once is enough");
+    }
+
+    #[test]
+    fn a_long_question_is_read_whole() {
+        let mut skin = at_work(&[], true);
+        let row = |y: usize, text: &str| format!("\x1b[{y};1H{BOX}{}\r{BOX}{text}", " ".repeat(80));
+        let view = [
+            row(19, ""),
+            row(20, "  Question 1/2"),
+            row(21, "  Should I delete the old files or"),
+            row(22, "  keep them until the release?"),
+            row(23, ""),
+            row(24, "  › 1. Delete"),
+            row(25, ""),
+        ]
+        .concat();
+        skin.feed(format!("\x1b[?2026h\x1b[0m\x1b[19;1H\x1b[J{view}\x1b[?25l\x1b[?2026l").as_bytes(), 1_003_000, &mut Vec::new());
+        assert_eq!(skin.painter.question, "Should I delete the old files or keep them until the release?");
+    }
+
+    #[test]
+    fn the_wave_makes_room_for_text() {
+        let wave = |chat: &[(usize, &str)]| {
+            let mut skin = Skin::new(120, 30, "");
+            skin.learn(DARK);
+            (skin.painter.pictures, skin.painter.hud) = (true, true);
+            skin.pictures.cell = (2.0, 4.0);
+            let rows: String = chat.iter().map(|(y, text)| format!("\x1b[{};1H\x1b[0m{text}", y + 1)).collect();
+            let screen = scene(120, 30, 1, true).replace("\x1b[?2026l", &format!("{rows}\x1b[27;3H\x1b[?2026l"));
+            for time in [1_000_000, 1_002_000] {
+                skin.feed(format!("\x1b[?1049h{screen}").as_bytes(), time, &mut Vec::new());
+            }
+            skin.stage.areas()[2]
+        };
+        let long = "word ".repeat(23);
+        assert_eq!(wave(&[]), Some((82, 23, 36, 2)));
+        // Behind the working line, up to the right edge.
+        assert_eq!(wave(&[(23, "\x1b[24;101Hwords of Codex")]), Some((82, 24, 36, 1)));
+        assert_eq!(wave(&[(24, &long)]), None);
+    }
+
+    #[test]
+    fn swims_only_where_nothing_stands() {
+        assert!(at_work(&[], true).stage.areas()[1].is_some());
+        assert!(at_work(&[(24, "                                                            queued message")], true).stage.areas()[1].is_none());
+        assert!(at_work(&[(24, "\x1b_Ga=T,t=d,f=100,c=80,r=1,q=2,i=9,m=0,C=1;AAAA\x1b\\")], true).stage.areas()[1].is_none());
+    }
+
+    #[test]
+    fn a_second_header_gets_blocks_and_costs_nothing() {
+        let mut skin = at_work(&[(9, "  \x1b[36m>_ \x1b[39;1mOpenAI Codex\x1b[22;2m (v0.180.0)"), (10, "\x1b[2m     ~/work")], false);
+        skin.repaint(1_009_000, &mut Vec::new());
+        assert_eq!(skin.stage.areas()[0], Some((1, 0, 12, 4)));
+        assert!(skin.shown.row(9).iter().any(|cell| cell.is('▀')), "the second one is there too");
+        let mut out = Vec::new();
+        skin.repaint(1_010_000, &mut out);
+        assert!(out.is_empty(), "{} bytes while nothing moves", out.len());
+    }
+
+    #[test]
+    fn says_only_the_answer_to_your_last_message() {
+        let edge = format!("\x1b[48;2;71;73;79m{}", " ".repeat(80));
+        let sent = format!("{edge}\r\x1b[1m›\x1b[22m and now?");
+        let old = [(5, "\x1b[2m•\x1b[0m The old answer. More."), (7, edge.as_str()), (8, sent.as_str()), (9, edge.as_str())];
+        let answer = |rest: &[(usize, &str)]| at_work(&[&old[..], rest].concat(), false).last_answer().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(answer(&[(11, "\x1b[2m•\x1b[0m The new one."), (12, "  It goes on.")]), "The new one. It goes on.");
+        assert_eq!(answer(&[(11, "\x1b[2m•\x1b[0m \x1b[1mRan\x1b[0m ls")]), "");
+        assert_eq!(answer(&[(11, "\x1b[31m■ Conversation interrupted")]), "");
+    }
+
+    #[test]
+    fn leaves_your_shell_alone() {
+        let (plain, _) = paint(60, 8, &[(0, "\x1b[2m•\x1b[0m hello"), (2, "\x1b[2m  Worked for 3s")]);
+        for mut skin in [plain, at_work(&[], true)] {
+            let mut out = Vec::new();
+            skin.feed(b"\x1b[?1049l", 1_002_100, &mut out);
+            assert_eq!(out, b"\x1b[?1049l");
+            out.clear();
+            skin.repaint(1_002_200, &mut out);
+            assert!(out.is_empty() && skin.stage.areas() == [None; 4], "{:?}", String::from_utf8_lossy(&out));
+        }
+    }
+
+    /// The colors and words of a reply, in every style a reply can have, never turn into one of Codex's own labels.
+    #[test]
+    fn replies_keep_their_words() {
+        let replies = [
+            "• \x1b[1mRan\x1b[0m the tests",
+            "• \x1b[1mEdited\x1b[0m a.md (+1 -1)",
+            "  Worked for 4s • 1:21 PM",
+            "  Worked for me",
+            "• Working (3s • esc to interrupt)",
+            "• \x1b[1mViewed image\x1b[0m of it",
+            "  >_ OpenAI Codex (v9)",
+            "  └ app",
+        ];
+        for reply in replies {
+            let mut skin = Skin::new(80, 10, "");
+            skin.learn(DARK);
+            let reply = reply.replacen('•', "\x1b[2m•\x1b[0m", usize::from(reply.starts_with('•')));
+            let screen = format!("\x1b[?1049h\x1b[?2026h\x1b[3;1H{reply}\x1b[?2026l");
+            skin.feed(screen.as_bytes(), 1_000_000, &mut Vec::new());
+            let text = |grid: &Grid| grid.row(2).iter().map(Cell::column).collect::<String>().trim_end().replace('•', "●");
+            let same = text(&skin.shown) == text(&skin.screen.grid);
+            assert!(same, "{} became {}", text(&skin.screen.grid), text(&skin.shown));
+        }
+    }
+}

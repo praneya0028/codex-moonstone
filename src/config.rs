@@ -1,0 +1,112 @@
+//! The few settings there are, in `~/.config/moonstone/config.toml`. The look is on from the start. Whatever changes how things behave
+//! is off until you ask for it.
+
+use std::path::PathBuf;
+use std::{env, fs, io};
+
+use unicode_width::UnicodeWidthStr;
+
+use crate::avatar::AVATARS;
+use crate::color::THEMES;
+use crate::launch::home;
+use crate::persona::first_name;
+
+pub struct Switch {
+    pub name: &'static str,
+    pub about: &'static str,
+    normal: bool,
+}
+
+pub const SWITCHES: [Switch; 8] = [
+    Switch { name: "voice", about: "hold space to talk", normal: true },
+    Switch { name: "motion", about: "animations, fades and the light that follows your typing", normal: true },
+    Switch { name: "hud", about: "the reactor on an empty screen and the live wave while Codex works", normal: true },
+    Switch { name: "sound", about: "a soft sound when Codex is done or needs you while you are in another window", normal: false },
+    Switch { name: "speak", about: "your assistant greets you, says when it is done and reads the first sentence of the answer", normal: false },
+    Switch { name: "wait_for_me", about: "questions wait for your answer, Codex does not go on without it", normal: false },
+    Switch { name: "ask_twice", about: "Esc and Ctrl+C ask once more before they stop or quit Codex", normal: false },
+    Switch { name: "zen", about: "hide the status bar and the key hints", normal: false },
+];
+
+pub const LONGEST_NAME: usize = 24;
+
+pub struct Config {
+    pub theme: String,
+    pub avatar: String,
+    /// What the assistant is called, what it calls you and the system voice it uses.
+    pub name: String,
+    pub you: String,
+    pub speaker: String,
+    on: [bool; SWITCHES.len()],
+}
+
+pub fn path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(home()?.join(".config")))?;
+    Some(base.join("moonstone").join("config.toml"))
+}
+
+fn lines() -> Vec<String> {
+    path().and_then(|file| fs::read_to_string(file).ok()).map(|text| text.lines().map(String::from).collect()).unwrap_or_default()
+}
+
+/// `theme = "ember"  # note` split into its name and value.
+fn entry(line: &str) -> Option<(&str, &str)> {
+    let (name, value) = line.split('#').next()?.split_once('=')?;
+    Some((name.trim(), value.trim().trim_matches('"')))
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let mut config = Config {
+            theme: THEMES[0].name.into(),
+            avatar: AVATARS[0].name.into(),
+            name: "Rock".into(),
+            you: first_name(),
+            speaker: "Daniel".into(),
+            on: SWITCHES.map(|switch| switch.normal),
+        };
+        for line in lines() {
+            match entry(&line) {
+                Some(("theme", value)) => config.theme = value.into(),
+                Some(("avatar", value)) => config.avatar = value.into(),
+                Some(("name", value)) => config.name = value.into(),
+                Some(("you", value)) => config.you = value.into(),
+                Some(("speaker", value)) => config.speaker = value.into(),
+                Some((name, value)) => {
+                    if let Some(i) = SWITCHES.iter().position(|switch| switch.name == name) {
+                        config.on[i] = value == "true" || (value != "false" && SWITCHES[i].normal);
+                    }
+                }
+                None => {}
+            }
+        }
+        // They go to the screen as they are.
+        for name in [&mut config.name, &mut config.you, &mut config.speaker] {
+            *name = name.chars().filter(|ch| !ch.is_control()).take(LONGEST_NAME).collect();
+            if name.width() == 0 {
+                name.clear();
+            }
+        }
+        if let Ok(theme) = env::var("MOONSTONE_THEME") {
+            config.theme = theme;
+        }
+        config
+    }
+
+    pub fn is_on(&self, name: &str) -> bool {
+        SWITCHES.iter().position(|switch| switch.name == name).is_some_and(|i| self.on[i])
+    }
+}
+
+/// Changes one setting and leaves every other line alone.
+pub fn set(name: &str, value: &str) -> io::Result<()> {
+    let file = path().ok_or(io::ErrorKind::NotFound)?;
+    let mut lines = lines();
+    let line = format!("{name} = {value}");
+    match lines.iter_mut().find(|line| entry(line).is_some_and(|(known, _)| known == name)) {
+        Some(old) => *old = line,
+        None => lines.push(line),
+    }
+    fs::create_dir_all(file.parent().ok_or(io::ErrorKind::NotFound)?)?;
+    fs::write(file, lines.join("\n") + "\n")
+}

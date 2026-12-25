@@ -1,0 +1,524 @@
+//! One loop that waits for keys, for Codex, for the microphone and for the next animation frame.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::answers::Answers;
+use crate::avatar::Avatar;
+use crate::config::Config;
+use crate::persona::{self, Speaker};
+use crate::pty::{self, Child, Raw};
+use crate::recall::Recall;
+use crate::skin::Skin;
+use crate::sound::{News, Sound};
+use crate::stage;
+use crate::voice::Voice;
+use crate::{keys, launch, paste};
+
+const FRAME_MS: i64 = 33;
+/// The end of a frame can arrive in two halves. If the second one does not come, it was something else.
+const HOLD_MS: i64 = 10;
+/// Codex hands the screen back right after Ctrl+Z. Later than this it leaves for another reason.
+const SUSPEND_MS: i64 = 500;
+/// It still sends a few last bytes then. Wait until it is quiet, but not longer than it waits for the shell, which is a second.
+const LAST_BYTES_MS: i64 = 40;
+const LAST_BYTES_MAX_MS: i64 = 500;
+const LEAVE_SCREEN: &[u8] = b"\x1b[?1049l";
+const TAKE_SCREEN: &[u8] = b"\x1b[?2004h";
+const BATCH: usize = 1 << 18;
+const ESC_MS: i64 = 1500;
+const SPLIT_MS: i64 = 20;
+const ASK_MS: i64 = 1500;
+const WAITED_MS: i64 = 1500;
+const STOPPED_MS: i64 = 3000;
+/// F13, as terminals with the newer keyboard protocol send it.
+const NO_KEY: &[u8] = b"\x1b[57376u";
+
+/// Milliseconds that only ever go forward, also when the clock of the computer is set back.
+pub fn now() -> i64 {
+    static START: OnceLock<(Instant, i64)> = OnceLock::new();
+    let (start, at) = START.get_or_init(|| (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)));
+    at + start.elapsed().as_millis() as i64
+}
+
+struct App {
+    child: Child,
+    raw: Raw,
+    skin: Skin,
+    voice: Voice,
+    recall: Recall,
+    /// Keys Codex has not taken yet.
+    input: Vec<u8>,
+    suspend_until: i64,
+    suspend_at: Option<i64>,
+    left_at: Option<i64>,
+    recent: Vec<u8>,
+    hold_until: Option<i64>,
+    frame_at: Option<i64>,
+    ask_twice: bool,
+    /// Until when a second Esc stops Codex.
+    esc_until: Option<i64>,
+    pasting: bool,
+    sound: Sound,
+    speaker: Speaker,
+    greeted: bool,
+    /// When you last pressed a key that stops Codex.
+    stopped_at: i64,
+    wait_for_me: bool,
+    waited_at: i64,
+    /// False while you are in another window. Unknown until the terminal says so.
+    here: Option<bool>,
+    /// When the terminal was asked for its colors, and what it says.
+    asked_at: i64,
+    answers: Answers,
+    /// The end of the last read.
+    tail: Vec<u8>,
+}
+
+/// Runs Codex under the look and returns its exit code.
+pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper: Option<PathBuf>) -> std::io::Result<i32> {
+    std::panic::set_hook(Box::new(|_| {}));
+    let size = pty::size();
+    let signals = pty::signals()?;
+    let child = pty::spawn(program, args, size)?;
+    let raw = Raw::new()?;
+    let mut skin = Skin::new(size.ws_col as usize, size.ws_row as usize, &config.theme);
+    skin.enabled = look;
+    skin.pictures.cell = cell_size(size);
+    skin.painter.motion.still = !config.is_on("motion");
+    skin.painter.zen = config.is_on("zen");
+    skin.painter.avatar = Some(Avatar::named(&config.avatar));
+    skin.stage.name = Avatar::named(&config.avatar).name;
+    skin.painter.pictures = look && stage::is_supported();
+    skin.painter.hud = config.is_on("hud");
+    skin.folder = launch::folder(args);
+    skin.has_voice = config.is_on("voice") && helper.is_some();
+    (skin.name, skin.you) = (config.name.clone(), config.you.clone());
+    let mut app = App {
+        child,
+        raw,
+        skin,
+        voice: Voice::new(helper.filter(|_| config.is_on("voice"))),
+        recall: Recall::default(),
+        input: Vec::new(),
+        suspend_until: 0,
+        suspend_at: None,
+        left_at: None,
+        recent: Vec::new(),
+        hold_until: None,
+        frame_at: None,
+        ask_twice: config.is_on("ask_twice"),
+        esc_until: None,
+        pasting: false,
+        sound: Sound::new(config.is_on("sound")),
+        speaker: Speaker::new(config.is_on("speak"), config.speaker.clone()),
+        greeted: false,
+        stopped_at: 0,
+        wait_for_me: config.is_on("wait_for_me"),
+        waited_at: 0,
+        here: None,
+        asked_at: 0,
+        answers: Answers::default(),
+        tail: Vec::new(),
+    };
+    // Whatever fails in our own code, the session goes on. From then on it is Codex and nothing else.
+    let code = loop {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run(signals))) {
+            Ok(code) => break code,
+            Err(_) => app.step_aside(),
+        }
+    };
+    app.voice.close();
+    app.speaker.hush();
+    if pty::in_foreground() {
+        app.raw.off();
+    }
+    Ok(code)
+}
+
+impl App {
+    fn run(&mut self, signals: i32) -> i32 {
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let time = now();
+            let due = [self.hold_until, self.frame_at, self.suspend_at, self.recall.due, self.esc_until, self.answers.due, self.voice.due(time)].into_iter().flatten().min();
+            let voice = self.voice.output();
+            let mut fds = vec![(0, false), (self.child.master, !self.input.is_empty()), (signals, false)];
+            fds.extend(voice.map(|fd| (fd, false)));
+            let ready = pty::wait(&fds, due.map(|due| due - time));
+
+            if ready[2]
+                && let Some(code) = self.signal(signals)
+            {
+                return code;
+            }
+            if ready[0] {
+                match pty::read(0, &mut buffer) {
+                    Ok(Some(size)) => self.keys(&buffer[..size]),
+                    Ok(None) => {}
+                    Err(_) => return self.hang_up(),
+                }
+            }
+            if ready[1] {
+                let mut batch = Vec::new();
+                while batch.len() < BATCH
+                    && let Ok(Some(size)) = pty::read(self.child.master, &mut buffer)
+                {
+                    batch.extend_from_slice(&buffer[..size]);
+                }
+                if batch.is_empty() && self.input.is_empty() {
+                    // Codex closed its side. Its exit code follows.
+                    return self.finish(self.child.exit_code(true).unwrap_or(0));
+                }
+                self.codex(&batch);
+            }
+            if ready.get(3) == Some(&true) {
+                self.voice.listen(&mut self.skin, now(), &mut self.input);
+            }
+            self.timers();
+            self.send();
+        }
+    }
+
+    fn step_aside(&mut self) {
+        self.voice.close();
+        self.voice = Voice::new(None);
+        self.recall = Recall::default();
+        self.skin.enabled = false;
+        self.skin.speech = None;
+        self.skin.note = None;
+        self.ask_twice = false;
+        (self.frame_at, self.esc_until) = (None, None);
+    }
+
+    fn print(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match pty::write(1, bytes) {
+                Ok(0) => drop(pty::wait(&[(1, true)], Some(100))),
+                Ok(size) => bytes = &bytes[size..],
+                // The terminal is gone. Leaving closes Codex's terminal too, so it ends the same way as without us.
+                Err(_) => std::process::exit(self.hang_up()),
+            }
+        }
+    }
+
+    fn hang_up(&mut self) -> i32 {
+        self.voice.close();
+        std::process::exit(129)
+    }
+
+    /// Hands as many keys to Codex as it takes right now.
+    fn send(&mut self) {
+        while !self.input.is_empty() {
+            match pty::write(self.child.master, &self.input) {
+                Ok(0) => return,
+                Ok(size) => drop(self.input.drain(..size)),
+                Err(_) => self.input.clear(),
+            }
+        }
+    }
+
+    fn keys(&mut self, input: &[u8]) {
+        let time = now();
+        let (rest, answers) = self.answers.split(input, self.skin.screen.asked > 0, time);
+        for answer in answers {
+            if self.skin.color(&answer) {
+                self.input.extend_from_slice(&answer);
+            } else {
+                self.answers.expected = self.answers.expected.saturating_sub(1);
+                self.repaint(time);
+            }
+        }
+        if !rest.is_empty() {
+            self.typed(&rest, time);
+        }
+    }
+
+    fn typed(&mut self, key: &[u8], time: i64) {
+        self.skin.notice(key, time);
+        // You always have the first word.
+        if !keys::is_quiet(key) {
+            self.speaker.hush();
+        }
+        if keys::is_escape(key) || key == b"\x03" {
+            self.stopped_at = time;
+        }
+        let mut key = key;
+        let (rest, changed);
+        if !self.pasting {
+            for part in keys::parts(key) {
+                match part {
+                    b"\x1b[I" => {
+                        self.here = Some(true);
+                        self.ask_colors(time);
+                    }
+                    b"\x1b[O" => self.here = Some(false),
+                    b"\r" => self.skin.pictures.send(&self.skin.screen, self.skin.composer),
+                    _ => {}
+                }
+            }
+            (rest, changed) = self.skin.pictures.handle(key, time);
+            if changed {
+                self.repaint(time);
+            }
+            if rest.is_empty() {
+                return;
+            }
+            key = &rest;
+        }
+        // An Esc that was held back turns out to be the first half of an arrow or another special key.
+        if self.esc_until.is_some_and(|until| time - (until - ESC_MS) < SPLIT_MS) && key.starts_with(b"[") {
+            self.input.push(0x1b);
+        }
+        if !self.pasting
+            && let Some(paste) = paste::picture(key)
+        {
+            self.skin.pictures.pasted(paste.files, time);
+            return self.input.extend_from_slice(&paste.send);
+        }
+        if self.is_pasting(key) {
+            self.recall.before(key, &self.skin, time, &mut self.input);
+            return self.input.extend_from_slice(key);
+        }
+        if self.voice.handle(key, &mut self.skin, time, &mut self.input) || self.holds_escape(key, time) {
+            return;
+        }
+        self.recall.before(key, &self.skin, time, &mut self.input);
+        self.input.extend_from_slice(key);
+        if keys::has_suspend(key) {
+            self.suspend_until = time + SUSPEND_MS;
+            self.recent.clear();
+        } else if self.suspend_until - time < SUSPEND_MS - 100 && !keys::is_quiet(key) {
+            // Codex did not act on it, and now something else is going on.
+            self.suspend_until = 0;
+        }
+    }
+
+    /// Codex asks for the colors only once, when it starts. Asking again when you come back to the window is how a change between
+    /// light and dark is noticed.
+    fn ask_colors(&mut self, time: i64) {
+        if self.answers.expected == 0 && time - self.asked_at > ASK_MS && self.skin.can_ask() {
+            self.asked_at = time;
+            self.answers.expected = 2;
+            self.print(b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\");
+        }
+    }
+
+    /// What follows from the screen Codex shows now.
+    fn look(&mut self, time: i64) {
+        let painter = &self.skin.painter;
+        let news = self.sound.watch(painter.motion.is_busy(), painter.needs_you, self.here.map(|here| !here), time);
+        if self.speaker.is_on() {
+            let Skin { you, name, .. } = &self.skin;
+            if !self.greeted && self.skin.composer.is_some() {
+                self.greeted = true;
+                self.speaker.say(&persona::hello(you, name));
+            }
+            match news {
+                Some(News::Asks) => self.speaker.say(&persona::question(you, &painter.question)),
+                // You stopped it yourself, so there is nothing to tell.
+                Some(News::Done) if time - self.stopped_at < STOPPED_MS => {}
+                Some(News::Done) => {
+                    let answer = persona::first_sentence(&self.skin.last_answer());
+                    self.speaker.say(if answer.is_empty() { "Done." } else { &answer });
+                }
+                None => {}
+            }
+        }
+        let is_talking = self.speaker.is_talking();
+        let painter = &mut self.skin.painter;
+        painter.motion.talk(is_talking, time);
+        if self.wait_for_me && painter.counting && time - self.waited_at > WAITED_MS {
+            // Any key stops the countdown. This one exists on no keyboard and does nothing else.
+            self.waited_at = time;
+            self.input.extend_from_slice(NO_KEY);
+        }
+    }
+
+    /// Pasted text can hold anything and can arrive in pieces. It is never read as keys.
+    fn is_pasting(&mut self, key: &[u8]) -> bool {
+        // A mark can be cut in two as well.
+        let all = [&self.tail[..], key].concat();
+        let last = |mark: &[u8]| all.windows(mark.len()).rposition(|part| part == mark);
+        let (start, end) = (last(paste::START), last(paste::END));
+        self.tail = all[all.len().saturating_sub(paste::START.len() - 1)..].to_vec();
+        let inside = self.pasting || start.is_some();
+        self.pasting = if start.is_some() || end.is_some() { start > end } else { self.pasting };
+        inside
+    }
+
+    /// With `ask_twice`, the first Esc while Codex works only asks, and so does the first Ctrl+C that would quit. It never touches menus:
+    /// those are open when the box is not a plain line.
+    fn holds_escape(&mut self, key: &[u8], time: i64) -> bool {
+        let first = self.esc_until.take().is_none_or(|until| time > until);
+        self.skin.note = None;
+        if !self.ask_twice || !first {
+            return false;
+        }
+        let line = self.skin.typed();
+        let note = match self.skin.painter.motion.is_busy() {
+            true if line.is_some() && keys::is_escape(key) => "press esc again to stop",
+            false if line.as_deref() == Some("") && matches!(key, b"\x03" | b"\x1b[99;5u" | b"\x1b[99;5:1u") => "press ctrl+c again to quit",
+            _ => return false,
+        };
+        self.esc_until = Some(time + ESC_MS);
+        self.skin.note = Some(note.into());
+        self.repaint(time);
+        true
+    }
+
+    fn codex(&mut self, bytes: &[u8]) {
+        let time = now();
+        if (time < self.suspend_until || self.suspend_at.is_some()) && !bytes.is_empty() {
+            let before = self.recent.len();
+            self.recent.extend_from_slice(bytes);
+            if let Some(left) = find(&self.recent, LEAVE_SCREEN) {
+                if let Some(back) = find(&self.recent[left..], TAKE_SCREEN) {
+                    let cut = (left + back).saturating_sub(before);
+                    self.show(&bytes[..cut], time);
+                    self.suspend();
+                    return self.show(&bytes[cut..], now());
+                }
+                let left_at = *self.left_at.get_or_insert(time);
+                self.suspend_at = Some((time + LAST_BYTES_MS).min(left_at + LAST_BYTES_MAX_MS));
+            }
+        }
+        self.show(bytes, time);
+    }
+
+    fn show(&mut self, bytes: &[u8], time: i64) {
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        self.skin.feed(bytes, time, &mut out);
+        self.hold_until = self.skin.is_holding().then_some(time + HOLD_MS);
+        self.print(&out);
+        self.look(time);
+        self.animate(time);
+    }
+
+    /// Short animations run on their own small timer. When none is running, nothing is sent and nothing wakes up.
+    fn animate(&mut self, time: i64) {
+        if self.skin.is_moving(time) {
+            self.frame_at.get_or_insert(time + FRAME_MS);
+        }
+    }
+
+    fn timers(&mut self) {
+        let time = now();
+        let is_due = |due: Option<i64>| due.is_some_and(|due| time >= due);
+        if is_due(self.suspend_at) {
+            self.suspend();
+        }
+        if is_due(self.hold_until) {
+            self.hold_until = None;
+            let mut out = Vec::new();
+            self.skin.flush(&mut out);
+            self.print(&out);
+        }
+        if is_due(self.answers.due) {
+            let key = self.answers.give_up();
+            if !key.is_empty() {
+                self.typed(&key, time);
+            }
+        }
+        if is_due(self.recall.due) {
+            self.recall.restore(&self.skin, &mut self.input);
+        }
+        if is_due(self.esc_until) {
+            self.esc_until = None;
+            self.skin.note = None;
+            self.repaint(time);
+        }
+        let speaking = self.skin.speech.is_some() || (self.skin.note.is_some() && self.esc_until.is_none());
+        if speaking || self.voice.due(time).is_some() {
+            self.voice.tick(&mut self.skin, time, &mut self.input);
+            self.repaint(time);
+        } else if is_due(self.frame_at) {
+            self.repaint(time);
+        }
+    }
+
+    fn repaint(&mut self, time: i64) {
+        self.frame_at = None;
+        self.skin.painter.motion.talk(self.speaker.is_talking(), time);
+        let mut out = Vec::new();
+        self.skin.repaint(time, &mut out);
+        self.print(&out);
+        self.animate(time);
+    }
+
+    /// Codex's own terminal hides its Ctrl+Z from the shell, so stop here at the point where Codex hands the screen back.
+    fn suspend(&mut self) {
+        (self.suspend_at, self.left_at, self.suspend_until) = (None, None, 0);
+        if !self.child.signal(libc::SIGSTOP) {
+            return;
+        }
+        let call_off = self.child.guard();
+        self.raw.off();
+        // Sleeps here until the shell continues us: with fg, or with kill, which then goes on to Codex. After bg there is
+        // no terminal to draw on, so sleep again like any full-screen program.
+        pty::forget_ending();
+        while !pty::is_ending() {
+            unsafe { libc::kill(0, libc::SIGTSTP) };
+            if pty::in_foreground() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if pty::in_foreground() {
+            self.raw.on();
+        }
+        call_off();
+        self.resize();
+        self.child.signal(libc::SIGCONT);
+    }
+
+    fn resize(&mut self) {
+        let size = pty::size();
+        self.skin.resize(size.ws_col as usize, size.ws_row as usize);
+        self.skin.pictures.cell = cell_size(size);
+        self.child.resize(size);
+    }
+
+    /// Returns an exit code when it is time to leave.
+    fn signal(&mut self, signals: i32) -> Option<i32> {
+        let mut bytes = [0; 64];
+        let size = pty::read(signals, &mut bytes).ok()??;
+        for &byte in &bytes[..size] {
+            match byte as i32 {
+                libc::SIGWINCH => self.resize(),
+                libc::SIGHUP => return Some(self.hang_up()),
+                libc::SIGCHLD => {
+                    if let Some(code) = self.child.exit_code(false) {
+                        return Some(self.finish(code));
+                    }
+                }
+                signal @ (libc::SIGTERM | libc::SIGINT) => drop(self.child.signal(signal)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Prints what Codex said last.
+    fn finish(&mut self, code: i32) -> i32 {
+        let mut buffer = vec![0; 1 << 16];
+        while let Ok(Some(size)) = pty::read(self.child.master, &mut buffer) {
+            self.show(&buffer[..size], now());
+        }
+        let mut out = Vec::new();
+        self.skin.flush(&mut out);
+        self.print(&out);
+        code
+    }
+}
+
+/// Pixels of one cell, or zero when the terminal does not tell.
+fn cell_size(size: libc::winsize) -> (f64, f64) {
+    (size.ws_xpixel as f64 / size.ws_col as f64, size.ws_ypixel as f64 / size.ws_row as f64)
+}
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    bytes.windows(what.len()).position(|part| part == what)
+}

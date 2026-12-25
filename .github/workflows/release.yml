@@ -1,0 +1,54 @@
+# A tag like v0.5.0 builds the programs that get.sh installs.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-26, target: aarch64-apple-darwin, name: macos-arm64, swift: arm64-apple-macos26.0 }
+          - { os: macos-26, target: x86_64-apple-darwin, name: macos-x64, swift: x86_64-apple-macos26.0 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64 }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The tag and the version are the same
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Pack
+        run: |
+          mkdir out && cp target/${{ matrix.target }}/release/moonstone LICENSE README.md out/
+          if [ -n "${{ matrix.swift }}" ]; then
+            swiftc -parse-as-library -O -target ${{ matrix.swift }} voice/moonstone-voice.swift -o out/moonstone-voice
+          fi
+          file=moonstone-${{ matrix.name }}.tar.gz
+          tar -czf "$file" -C out .
+          if command -v sha256sum; then sha256sum "$file"; else shasum -a 256 "$file"; fi > "$file.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.name }}
+          path: moonstone-*.tar.gz*
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" moonstone-* --repo "$GITHUB_REPOSITORY" --title "Moonstone ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
