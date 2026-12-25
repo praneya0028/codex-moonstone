@@ -149,6 +149,11 @@ pub fn is_deck(input: &[u8]) -> bool {
     is_press(input, b"\x0b", "107", "5")
 }
 
+/// Ctrl+\, which closes and opens the cockpit.
+pub fn is_cockpit(input: &[u8]) -> bool {
+    is_press(input, b"\x1c", "92", "5")
+}
+
 /// Ctrl+C on its own.
 pub fn is_interrupt(input: &[u8]) -> bool {
     is_press(input, b"\x03", "99", "5")

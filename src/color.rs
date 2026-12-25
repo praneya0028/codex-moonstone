@@ -43,6 +43,13 @@ impl Color {
         Color::rgb(r << 16 | g << 8 | b)
     }
 
+    /// The same hue, readable on a light or a dark background.
+    pub fn readable(self, on_light: bool) -> Color {
+        let c = self.channels();
+        let is_bright = c.iter().max().unwrap() + c.iter().min().unwrap() > 255;
+        if is_bright == on_light { self.mirrored() } else { self }
+    }
+
     pub fn near(self, other: Color) -> bool {
         self.is_rgb() && self.channels().iter().zip(other.channels()).all(|(a, b)| (a - b).abs() <= 2)
     }
@@ -255,5 +262,17 @@ impl Theme {
         let at = (turn - turn.floor()) * colors.len() as f64;
         let i = (at as usize).min(colors.len() - 1);
         colors[i].mix(colors[(i + 1) % colors.len()], at - i as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stays_readable_when_the_background_turns() {
+        let [blue, navy] = [0x5f9fff, 0x0a3069].map(Color::rgb);
+        assert_eq!((blue.readable(false), navy.readable(true)), (blue, navy));
+        assert!(!blue.readable(true).is_light() && navy.readable(false).is_light());
     }
 }

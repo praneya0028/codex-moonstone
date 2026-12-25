@@ -11,7 +11,9 @@ type Area = (usize, usize, usize, usize);
 
 /// From this size on there is room for it.
 const FROM: (usize, usize) = (150, 28);
-const WIDTH: std::ops::RangeInclusive<usize> = 40..=54;
+const WIDTH: usize = 40;
+/// It builds up from top to bottom behind a line of light.
+const OPENS_MS: f64 = 420.0;
 /// Rows that the words need. What is left is for the reactor.
 const WORDS: usize = 30;
 const REACTOR: std::ops::RangeInclusive<usize> = 10..=16;
@@ -21,24 +23,38 @@ const EDGES: usize = 5;
 const MOST_CHANGES: usize = 6;
 const LATE_MS: i64 = 1000;
 const KEYS: [(&str, &str); 7] = [
-    ("⌃K", "everything in one place"),
-    ("/talk", "speak with me"),
+    ("Ctrl+K", "a menu with everything"),
+    ("Ctrl+\\", "hide or show this side"),
+    ("/talk", "speak with me out loud"),
     ("/side", "a second chat beside it"),
     ("paste", "a picture or a video"),
-    ("esc esc", "clear the box or go back"),
-    ("space", "hold it to dictate"),
-    ("click me", "the same as ⌃K"),
+    ("Esc Esc", "clear the box or go back"),
+    ("Space", "hold it to dictate"),
 ];
 
 /// Columns for the cockpit in a window of this size.
 pub fn width(cols: usize, rows: usize) -> usize {
-    if cols >= FROM.0 && rows >= FROM.1 { (cols / 4).clamp(*WIDTH.start(), *WIDTH.end()) } else { 0 }
+    if cols >= FROM.0 && rows >= FROM.1 { WIDTH } else { 0 }
+}
+
+/// The cross in its corner, with some room around it.
+pub fn is_cross(cols: usize, x: usize, y: usize) -> bool {
+    y <= 2 && (cols.saturating_sub(EDGES)..cols).contains(&x)
 }
 
 /// Columns and rows of the reactor in it, in cells of this shape.
 pub fn reactor(width: usize, rows: usize, shape: f64) -> Option<(usize, usize)> {
     let tall = rows.saturating_sub(WORDS).min(*REACTOR.end()).min(((width - 6) as f64 / shape) as usize) & !1;
     (tall >= *REACTOR.start()).then(|| ((tall as f64 * shape).round() as usize & !1, tall))
+}
+
+/// A number of the status bar.
+#[derive(Clone, Debug)]
+pub struct Gauge {
+    pub name: String,
+    pub percent: u8,
+    /// It tells what is left, not what is used.
+    pub is_free: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -99,11 +115,13 @@ pub struct Cockpit {
     steps: Vec<Step>,
     going: Option<Step>,
     turn: Option<i64>,
+    /// When it was opened.
+    since: Option<i64>,
     /// How long the last turn took, and when it ended.
     took: Option<i64>,
     ended: i64,
     /// The numbers of the status bar, also while a question covers it.
-    pub gauges: Vec<(String, u8)>,
+    pub gauges: Vec<Gauge>,
     /// The last line of the message that began it.
     pub message: Option<String>,
 }
@@ -147,7 +165,7 @@ impl Cockpit {
 
     /// Another chat is on the screen.
     pub fn forget(&mut self) {
-        *self = Self { turn: self.turn, gauges: std::mem::take(&mut self.gauges), ..Self::default() };
+        *self = Self { turn: self.turn, since: self.since, gauges: std::mem::take(&mut self.gauges), ..Self::default() };
     }
 
     /// Notices a chat that begins with another message than the one these steps belong to.
@@ -162,7 +180,7 @@ impl Cockpit {
     }
 
     /// Draws it from this column on. Returns the place of the reactor, when a chat goes on and there is room.
-    pub fn paint(&self, canvas: &mut Grid, screen: &mut Screen, motion: &Motion, scene: &Scene) -> Option<Area> {
+    pub fn paint(&mut self, canvas: &mut Grid, screen: &mut Screen, motion: &Motion, scene: &Scene) -> Option<Area> {
         let Scene { theme, left, name, state, is_new, reactor, .. } = *scene;
         let Grid { cols, rows, .. } = *canvas;
         let palette = &theme.palette;
@@ -194,13 +212,14 @@ impl Cockpit {
         // `ROCK ─────── AT WORK 0:42`
         let title = words(&name.to_uppercase(), plain.at(BOLD));
         let label = words(&label, Cell::default().fg(color).at(BOLD));
-        let (start, end) = (from + title.len() + 1, to.saturating_sub(label.len() + 1));
+        let (start, end) = (from + title.len() + 1, to.saturating_sub(label.len() + 3));
         put(from, 1, &title);
         for x in start..end {
             let near = if matches!(state, State::Ready) { 0.0 } else { motion.sweep((x - start) as f64 / (end - start).max(1) as f64) };
             put(x, 1, &[Cell::of('─').fg(palette.rule.mix(theme.glow(x as f64 / 50.0), near))]);
         }
         put(end + 1, 1, &label);
+        put(to - 1, 1, &[quiet.with('×')]);
 
         let mut y = 3;
         let mut place = None;
@@ -219,45 +238,42 @@ impl Cockpit {
             let start = from + name.chars().count() + 1;
             put(start, y, &vec![Cell::of('─').fg(edge); to.saturating_sub(start)]);
         };
-        // What the machine and the chat have left.
-        let first = y + 1;
-        if !(scene.facts.is_empty() && scene.gauges.is_empty()) {
-            section(y, "SYSTEMS");
-            y = first + scene.facts.len() + scene.gauges.len() + 1;
+        // What the machine and the chat have left stands at the bottom, and the changed files above it. The steps grow towards them, so
+        // nothing in here ever moves because something else has grown.
+        let last = rows - 1;
+        let lines = scene.gauges.len() + scene.facts.len();
+        let systems = last - if lines > 0 { lines + 1 } else { 0 };
+        let first = systems + 1;
+        if lines > 0 {
+            section(systems, "SYSTEMS");
         }
-        let is_open = |y: usize| y + 3 < rows;
-        let (mut steps_at, mut keys_at, mut changes_at) = (None, None, None);
         let changes = self.changes();
-        let shown_changes = changes.len().min(MOST_CHANGES);
-        if is_new {
-            if is_open(y) {
-                section(y, "KEYS");
-                keys_at = Some(y + 1);
-            }
-        } else {
-            let reserve = if shown_changes > 0 { shown_changes + 2 } else { 0 };
-            if is_open(y) && (!self.steps.is_empty() || self.going.is_some()) {
-                section(y, "STEPS");
-                let room = (rows - 1).saturating_sub(y + 1 + reserve).max(1);
-                let count = (self.steps.len() + usize::from(self.going.is_some())).min(room);
-                steps_at = Some((y + 1, count));
-                y += count + 2;
-            }
-            if shown_changes > 0 && is_open(y) {
-                section(y, &format!("CHANGED {}", changes.len()));
-                changes_at = Some(y + 1);
-            }
+        let shown_changes = changes.len().min(MOST_CHANGES).min(rows / 6);
+        let changed = systems - if shown_changes > 0 && !is_new { shown_changes + 2 } else { 0 };
+        let (mut steps_at, mut keys_at, mut changes_at) = (None, None, None);
+        if changed < systems {
+            section(changed, &if changes.len() == 1 { "1 FILE CHANGED".into() } else { format!("{} FILES CHANGED", changes.len()) });
+            changes_at = Some(changed + 1);
+        }
+        let room = changed.saturating_sub(y + 2);
+        if is_new && room > 0 {
+            section(y, "SHORTCUTS");
+            keys_at = Some((y + 1, room));
+        } else if room > 0 && (!self.steps.is_empty() || self.going.is_some()) {
+            section(y, "STEPS");
+            steps_at = Some((y + 1, room.min(self.steps.len() + usize::from(self.going.is_some()))));
         }
         for (i, (name, value)) in scene.facts.iter().enumerate() {
-            put(from, first + i, &words(name, quiet));
-            put(from + NAME, first + i, &value[..value.len().min(wide - NAME)]);
+            let y = first + scene.gauges.len() + i;
+            put(from, y, &words(name, quiet));
+            put(from + NAME, y, &value[..value.len().min(wide - NAME)]);
         }
-        for (i, (name, percent)) in scene.gauges.iter().enumerate() {
-            let y = first + scene.facts.len() + i;
-            let long = wide.saturating_sub(NAME + 5);
+        for (i, Gauge { name, percent, is_free }) in scene.gauges.iter().enumerate() {
+            let y = first + i;
+            let long = wide.saturating_sub(NAME + 10);
             let full = (*percent as usize * long).div_ceil(100);
             // It warns when little is left.
-            let left = if name.ends_with("free") { *percent } else { 100 - percent };
+            let left = if *is_free { *percent } else { 100 - percent };
             let color = |x: usize| match left {
                 0..=12 => palette.bad,
                 13..=30 if !palette.amber.is_none() => palette.amber,
@@ -266,10 +282,10 @@ impl Cockpit {
             let bar: Vec<Cell> = (0..long).map(|x| if x < full { Cell::of('━').fg(color(x)) } else { Cell::of('─').fg(edge) }).collect();
             put(from, y, &words(&name.to_uppercase(), quiet));
             put(from + NAME, y, &bar);
-            put(to - 4, y, &words(&format!("{percent:>3}%"), quiet));
+            put(to - 9, y, &words(&format!("{percent:>3}% {}", if *is_free { "free" } else { "used" }), quiet));
         }
-        if let Some(at) = keys_at {
-            for (i, (key, about)) in KEYS.iter().enumerate().filter(|(i, _)| at + i < rows - 1) {
+        if let Some((at, room)) = keys_at {
+            for (i, (key, about)) in KEYS.iter().enumerate().take(room) {
                 put(from, at + i, &words(key, Cell::default().fg(palette.menu)));
                 put(from + NAME, at + i, &words(about, quiet));
             }
@@ -284,7 +300,10 @@ impl Cockpit {
                 };
                 // The older a step, the fainter it is.
                 let age = (count - 1 - i) as f64 / count as f64 * 0.55;
-                let ink = |cell: &Cell| if cell.fg.is_rgb() { cell.fg } else { theme.foreground.unwrap_or(Color::rgb(if theme.light { 0x1f2328 } else { 0xffffff })) };
+                // A step can be older than the theme.
+                let ink = |cell: &Cell| {
+                    if cell.fg.is_rgb() { cell.fg.readable(theme.light) } else { theme.foreground.unwrap_or(Color::rgb(if theme.light { 0x1f2328 } else { 0xffffff })) }
+                };
                 let fade = |cell: Cell| {
                     theme.background.map_or(cell, |back| Cell { fg: ink(&cell).mix(back, age), bg: Color::NONE, link: 0, at: cell.at & !(LOCKED | UNDERLINE), ..cell })
                 };
@@ -300,14 +319,33 @@ impl Cockpit {
             }
         }
         if let Some(at) = changes_at {
-            for (i, name) in changes.iter().take(shown_changes).enumerate().filter(|(i, _)| at + i < rows) {
+            for (i, name) in changes.iter().take(shown_changes).enumerate() {
                 // The end of a path says more than its start.
                 let size = name.chars().count();
                 let short: String = if size > wide { std::iter::once('…').chain(name.chars().skip(size + 1 - wide)).collect() } else { name.to_string() };
                 put(from, at + i, &words(&short, plain));
             }
         }
-        place
+        let since = *self.since.get_or_insert(motion.now);
+        let head = (motion.now - since) as f64 / OPENS_MS * rows as f64;
+        if !motion.still && head < rows as f64 {
+            for y in head as usize..rows {
+                canvas.cells[y * cols + left..(y + 1) * cols].fill(Cell::default());
+            }
+            for x in left..cols {
+                canvas.cells[head as usize * cols + x] = Cell::of('━').fg(theme.glow((x - left) as f64 / WIDTH as f64 * 0.6));
+            }
+        }
+        // The reactor starts when the light has passed it.
+        place.filter(|area| motion.still || head >= (area.1 + area.3) as f64)
+    }
+
+    pub fn is_opening(&self, now: i64) -> bool {
+        self.since.is_some_and(|since| ((now - since) as f64) < OPENS_MS)
+    }
+
+    pub fn close(&mut self) {
+        self.since = None;
     }
 }
 
@@ -324,7 +362,7 @@ pub struct Scene<'a> {
     /// Drawn with letters where a terminal has no pictures.
     pub blocks: Option<&'static Avatar>,
     pub facts: &'a [(&'static str, Vec<Cell>)],
-    pub gauges: &'a [(String, u8)],
+    pub gauges: &'a [Gauge],
 }
 
 #[cfg(test)]
@@ -406,12 +444,12 @@ mod tests {
 
     #[test]
     fn keys_fit_in_the_narrowest_one() {
-        assert!(KEYS.iter().all(|(key, about)| key.chars().count() < NAME && NAME + about.chars().count() <= WIDTH.start() - EDGES));
+        assert!(KEYS.iter().all(|(key, about)| key.chars().count() < NAME && NAME + about.chars().count() <= WIDTH - EDGES));
     }
 
     #[test]
     fn needs_room() {
-        assert_eq!((width(149, 60), width(200, 27), width(150, 28), width(211, 63), width(400, 90)), (0, 0, 40, 52, 54));
+        assert_eq!((width(149, 60), width(200, 27), width(150, 28), width(211, 63), width(400, 90)), (0, 0, 40, 40, 40));
         assert_eq!((reactor(52, 63, 2.0), reactor(40, 63, 2.0), reactor(52, 34, 2.0)), (Some((32, 16)), Some((32, 16)), None));
     }
 }

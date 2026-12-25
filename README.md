@@ -41,24 +41,24 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 In a wide window the right side belongs to Rock. You always see what is going on, also when the chat has scrolled on:
 
 - **The state** at the top: ready, at work and for how long, needs you, listening, speaking
-- **Systems:** the branch, the free memory, how full the context is and your limits, as lines of light that warn you
 - **Every step** of this turn, also those that have left the screen, with the ones that failed
 - **The files that changed**
+- **Systems:** your limits, how full the context is, the free memory and the branch, as lines of light that warn you
 
-It needs 150 columns and 28 rows. In a smaller window Codex has all of it. `Ctrl+K`, Switches, Cockpit turns it off.
+**`Ctrl+\` closes it and opens it again**, and so does a click on its `×` or on the mark at the input line. Codex gets the whole width at once, and the next tab starts the way you left it. It needs 150 columns and 28 rows. In a smaller window Codex has all of it.
 
 ### One key for everything
 
-![The deck](docs/deck.png)
+![The menu](docs/deck.png)
 
-Press `Ctrl+K` in an empty box, or click on Rock. The deck opens over your chat with everything you can do, in plain words. Type two letters and press enter.
+Press `Ctrl+K` in an empty box, or click on Rock. A menu opens over your chat with everything you can do, in plain words. Type two letters and press enter.
 
 - **A side chat** next to your chat, and back again with the same two keys. Rock goes where you are
 - Talk, play a video, model, go back, new chat, earlier chats, make room, rename, what changed, review, agents
-- Less common commands appear when you type them, like `/plan`, `/mcp` or `/copy`
+- Less common commands appear when you type them, like `/plan`, `/mcp` or `/status`
 - **Themes, companions and all switches**, live. You see each one while you go through the list, and Esc takes it back
 
-It uses Codex's own commands, so everything behaves as you know it. The command stands on the right, for next time. When Codex has a question for you, the deck closes at once.
+It uses Codex's own commands, so everything behaves as you know it. The command stands on the right, for next time. When Codex has a question for you, the menu closes at once.
 
 ![A side chat next to the first one](docs/side.png)
 
@@ -91,7 +91,7 @@ Type `/talk` and press enter. That is all.
 3. Codex works as always, with all its tools
 4. It reads the answer to you, without code and tables, and listens again
 
-Space interrupts it. **Esc ends the conversation**, and so does typing, saying "goodbye" or "Stop talking" in the deck. To have no voice at all, switch off Voice in the deck. Permission questions are read to you, but only a key can answer them.
+Space interrupts it. **Esc ends the conversation**, and so does typing, saying "goodbye" or "Stop talking" in the menu. To have no voice at all, switch off Voice in the menu. Permission questions are read to you, but only a key can answer them.
 
 It needs macOS 26 and costs nothing extra: your voice becomes text on your Mac, and Codex gets it like a typed message. Codex has a voice of its own as well, `/voice`. That one is a service of OpenAI and works as before.
 
@@ -137,7 +137,7 @@ When Codex asks for permission, the command stands on its own between two lines,
 
 ![Six companions](docs/companions.png)
 
-Six companions and five themes, in the deck or as a command. When your system changes between light and dark, everything follows live.
+Six companions and five themes, in the menu or as a command. When your system changes between light and dark, everything follows live.
 
 ```sh
 moonstone avatars            # see them
@@ -197,7 +197,7 @@ Everything works in every terminal with full color. Only the pictures need more:
 | Terminal | What you see |
 | --- | --- |
 | Orca, kitty, Ghostty, WezTerm | everything, with the reactor, the faces, thumbnails and video |
-| iTerm2, VS Code, Warp and others with full color | the same look, cockpit, deck and voice. Rock is drawn with blocks and the reactor, large pictures and video are left out |
+| iTerm2, VS Code, Warp and others with full color | the same look, cockpit, menu and voice. Rock is drawn with blocks and the reactor, large pictures and video are left out |
 | tmux, Zellij, screen and SSH | the same, so nothing heavy has to travel |
 | without full color | plain Codex |
 
@@ -209,7 +209,7 @@ It is used every day in Orca. kitty, Ghostty and WezTerm get their pictures in t
 | --- | --- |
 | `moonstone` | Codex with this look. All of Codex's own arguments work |
 | `/talk`, typed in the box | starts a live conversation |
-| `/deck`, typed in the box | opens the deck, like `Ctrl+K` |
+| `/deck`, typed in the box | opens the menu, like `Ctrl+K` |
 | `/play`, with or without a path | plays a video |
 | `moonstone setup` | adds the status bar and stops the jump at the end of a turn, `--undo` removes both |
 | `moonstone settings` | shows every setting |
@@ -222,14 +222,14 @@ It is used every day in Orca. kitty, Ghostty and WezTerm get their pictures in t
 
 ## Settings
 
-Change them in the deck and they work at once. They live in `~/.config/moonstone/config.toml`. What you change with a command is used by the next tab.
+Change them in the menu and they work at once. They live in `~/.config/moonstone/config.toml`. What you change with a command is used by the next tab.
 
 | Setting | At first | What it does |
 | --- | --- | --- |
 | `name` | `Rock` | what your assistant is called |
 | `you` | your first name | what it calls you |
 | `speaker` | `Daniel` | the system voice it speaks with |
-| `cockpit` | on | the right side of a wide window |
+| `cockpit` | on | the side panel of a wide window, `Ctrl+\` |
 | `hud` | on | the reactor, the track and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
 | `voice` | on | hold space to talk, and `/talk` |
@@ -247,7 +247,8 @@ All keys of Codex stay as they are. These are new:
 
 | Key | What it does |
 | --- | --- |
-| Ctrl+K, in an empty box | the deck. With text in the box it does what it does in Codex |
+| Ctrl+K, in an empty box | the menu. With text in the box it does what it does in Codex |
+| Ctrl+\ | closes and opens the cockpit |
 | hold space | talk. Esc while you hold it throws the words away |
 | Esc twice | clears the box. Up brings the draft back. In Vim mode Esc is only Vim's |
 | space, while it reads an answer in a conversation | it stops and listens |
@@ -296,7 +297,7 @@ Three rules keep it honest:
 - **Text on the screen cannot press keys.** Nothing that a model, a web page or a file prints makes Moonstone type, approve or open something. Only your keys, your clicks and your voice do.
 - **Your name** comes from the account on your computer and stays there.
 - **Speech** is turned into text by the engines of macOS on your Mac. Moonstone saves nothing of it.
-- **A key meant for the deck never answers a question.** When Codex asks something, the deck closes, and for the next 0.7 seconds no key reaches it. While Codex works, the deck only types a command. The Enter is yours.
+- **A key meant for the menu never answers a question.** When Codex asks something, the menu closes, and for the next 0.7 seconds no key reaches it. While Codex works, the menu only types a command. The Enter is yours.
 - **Videos** are read by your own ffmpeg. It gets one local file, no network, and no playlist that could name others.
 - **The microphone** is only open while you hold space, or in a conversation while the red dot shows. It closes while Codex works, while the voice speaks, when a question opens, after 45 seconds without a word and when you go to another window, if your terminal tells (tmux only does with `focus-events on`). In a conversation what it hears is sent when you pause, so others in the room can be heard too. What Codex may do without asking is still what you have allowed it.
 - **Photos** that Codex cannot read are converted into `~/.cache/moonstone/pictures`, a folder only you can open. The ones older than a week are deleted the next time one is converted.
@@ -310,10 +311,11 @@ Measured on a Mac with Codex 0.180.0 in a window of 211 by 63:
 
 | | Codex | Moonstone |
 | --- | --- | --- |
-| from the start until you can type | about 100 ms | about 105 ms |
-| from a key to its letter | 3.5 ms | 3.7 ms |
+| from the start until you can type | about 100 ms | about 110 ms |
+| from a key to its letter | 4 to 7 ms | 4 to 7 ms |
+| the same while Codex works | 5 ms | 7 to 8 ms |
 
-It is one program of 1.4 megabytes and uses about 30 MB of memory. While nothing moves it does nothing at all. Typing takes the same time while Codex works. As long as you type the pictures hold still, so a letter never waits behind one.
+It is one program of 1.4 megabytes and uses about 30 MB of memory. While nothing moves it does nothing at all. As long as you type the large pictures hold still, so a letter never waits behind one.
 
 ## Tests
 

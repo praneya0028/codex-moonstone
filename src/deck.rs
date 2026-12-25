@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::avatar::{self, AVATARS};
+use crate::cockpit::Gauge;
 use crate::color::{Color, THEMES, Theme};
 use crate::config::SWITCHES;
 use crate::grid::*;
@@ -95,7 +96,7 @@ const MAIN: [Row; 15] = [
 ];
 
 /// These only show up when you type for them.
-const MORE: [Row; 8] = [
+const MORE: [Row; 7] = [
     row("Plan", "a plan before anything changes", "/plan", Act::Command("/plan")),
     row("Goal", "a goal for a long task", "/goal", Act::Command("/goal")),
     row("Status", "this chat, its model and its limits", "/status", Act::Command("/status")),
@@ -103,7 +104,6 @@ const MORE: [Row; 8] = [
     row("Tools", "the MCP servers and their tools", "/mcp", Act::Command("/mcp")),
     row("Branch off", "the same chat a second time", "/fork", Act::Command("/fork")),
     row("Recap", "what happened so far, in short", "/recap", Act::Command("/recap")),
-    row("Copy", "the last answer, to the clipboard", "/copy", Act::Command("/copy")),
 ];
 
 struct Open {
@@ -133,7 +133,7 @@ pub struct Deck {
     /// A conversation is going on, so the same row ends it.
     pub talks: bool,
     /// What the status bar measures, in percent.
-    pub gauges: Vec<(String, u8)>,
+    pub gauges: Vec<Gauge>,
 }
 
 impl Deck {
@@ -388,8 +388,8 @@ impl Deck {
 
         // The same numbers as in the status bar, as lines of light.
         let mut x = left + WORDS;
-        for (name, percent) in self.gauges.iter().take(GAUGES) {
-            let size = name.chars().count() + GAUGE + 6;
+        for Gauge { name, percent, is_free } in self.gauges.iter().take(GAUGES) {
+            let size = name.chars().count() + GAUGE + 11;
             if x + size + 2 > left + wide {
                 break;
             }
@@ -399,7 +399,7 @@ impl Deck {
                 let color = if i < full { theme.glow(i as f64 / GAUGE as f64 * 0.5) } else { palette.rule };
                 put(at + i, top + 6, if i < full { "━" } else { "─" }, plain.fg(color), 0.2);
             }
-            put(at + GAUGE, top + 6, &format!(" {percent}%"), quiet, 0.2);
+            put(at + GAUGE, top + 6, &format!(" {percent}% {}", if *is_free { "free" } else { "used" }), quiet, 0.2);
             x += size + 3;
         }
 
@@ -523,7 +523,7 @@ mod tests {
         talking.talks = true;
         assert_eq!((talking.rows()[1].name.as_ref(), talking.rows()[1].key), ("Stop talking", "esc"));
         // What is rare only shows up when you ask for it.
-        assert!(names("copy") == ["Copy"] && !names("").contains(&"Copy".to_string()));
+        assert!(names("recap") == ["Recap"] && !names("").contains(&"Recap".to_string()) && names("copy").is_empty());
         assert!(names("zzz").is_empty());
         // Nothing to go to: Enter does nothing and it stays open.
         let mut deck = deck();

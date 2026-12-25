@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::cockpit::{self, Cockpit, Scene, State};
+use crate::cockpit::{self, Cockpit, Gauge, Scene, State};
 use crate::color::{Color, Theme};
 use crate::deck::Deck;
 use crate::grid::*;
@@ -43,7 +43,9 @@ pub const TALK: &str = "/talk";
 pub const DECK: &str = "/deck";
 pub const PLAY: &str = "/play";
 const OWN: [&str; 3] = [TALK, DECK, PLAY];
-const DECK_KEY: &str = "⌃K";
+const DECK_KEY: &str = "Ctrl+K menu";
+/// Stands in front of it while the cockpit is closed.
+const COCKPIT_KEY: &str = "Ctrl+\\ side panel · ";
 /// Codex shows its own voice in one of the last rows.
 const CODEX_VOICE_ROWS: usize = 12;
 
@@ -87,6 +89,8 @@ pub struct Skin {
     pub stage: Stage,
     pub deck: Deck,
     pub cockpit: Cockpit,
+    /// The two marks at the input line: their row, where they start, where the one for the deck starts and where it ends.
+    marks: Option<(usize, usize, usize, usize)>,
     /// Columns of the cockpit on the right. Codex does not know about them.
     pub panel: usize,
     pub player: Player,
@@ -127,6 +131,7 @@ impl Skin {
             stage: Stage::default(),
             deck: Deck::default(),
             cockpit: Cockpit::default(),
+            marks: None,
             panel: 0,
             player: Player::default(),
             interrupted: false,
@@ -374,6 +379,7 @@ impl Skin {
         self.composer = None;
         self.canvas.clone_from(&self.screen.grid);
         self.pictures.cover = None;
+        self.marks = None;
         if !self.enabled || self.screen.away {
             return self.shut_panels();
         }
@@ -413,6 +419,8 @@ impl Skin {
         self.look_ahead(now);
         if self.panel > 0 {
             self.fly(cols, is_new);
+        } else {
+            self.cockpit.close();
         }
         // In another theme the reactor is drawn again. Until then the one from before stays.
         if !self.painter.core_ready
@@ -451,12 +459,19 @@ impl Skin {
         let note = self.note.clone().or_else(|| self.hint());
         // While nothing goes on, this is where you learn the one key that leads everywhere.
         let calm = note.is_none() && self.painter.hud && !self.painter.zen && !self.painter.motion.is_busy() && self.is_box_empty();
-        if let Some(note) = note.or_else(|| calm.then(|| DECK_KEY.into())) {
+        let is_closed = self.panel == 0 && cockpit::width(self.canvas.cols, self.canvas.rows) > 0;
+        let door = if is_closed { COCKPIT_KEY } else { "" };
+        if let Some(note) = note.or_else(|| calm.then(|| format!("{door}{DECK_KEY}"))) {
             let label = self.screen.cells(&format!(" {note} "));
             // Sometimes Codex has something to say on this line itself. Its faint stars do not count.
             let is_free = self.text[composer.start][composer.left..].iter().take_while(|ch| **ch != '│').all(|ch| ch.is_whitespace() || matches!(ch, '\u{2800}'..='\u{28ff}'));
             if composer.width > label.len() + 2 && is_free {
-                let first = top * self.canvas.cols + composer.left + composer.width - label.len() - 2;
+                let from = composer.left + composer.width - label.len() - 2;
+                let first = top * self.canvas.cols + from;
+                if calm {
+                    let deck = from + label.len() - DECK_KEY.chars().count() - 2;
+                    self.marks = Some((top, from, deck, from + label.len()));
+                }
                 for (i, cell) in label.into_iter().enumerate() {
                     // This mark only stands there while the microphone is open.
                     let color = if calm {
@@ -472,7 +487,8 @@ impl Skin {
         }
         self.pictures.paint(&mut self.canvas, &mut self.screen, &self.theme, now);
         if self.deck.is_open() {
-            self.deck.gauges = self.gauges();
+            // The cockpit has them already.
+            self.deck.gauges = if self.panel == 0 { self.gauges() } else { Vec::new() };
         }
         if let Some(area) = self.deck.paint(&mut self.canvas, &mut self.screen, &self.theme, &self.painter.motion, &self.you, now) {
             self.clear_stage(self.deck.area());
@@ -511,6 +527,16 @@ impl Skin {
 
     fn is_in_cockpit(&self, wish: &Wish) -> bool {
         self.panel > 0 && matches!(wish.look, Look::Core(_)) && wish.area.0 >= self.screen.grid.cols - self.panel
+    }
+
+    /// Whether a click here closes or opens the cockpit.
+    pub fn is_door(&self, x: usize, y: usize) -> bool {
+        let is_cross = self.panel > 0 && cockpit::is_cross(self.canvas.cols, x, y);
+        is_cross || self.marks.is_some_and(|(row, from, deck, _)| y == row && (from..deck).contains(&x))
+    }
+
+    pub fn is_deck_mark(&self, x: usize, y: usize) -> bool {
+        self.marks.is_some_and(|(row, _, deck, to)| y == row && (deck..to).contains(&x))
     }
 
     /// Columns and rows of the reactor in the cockpit.
@@ -566,6 +592,9 @@ impl Skin {
             gauges: &gauges,
         };
         let place = self.cockpit.paint(&mut self.canvas, &mut self.screen, &self.painter.motion, &scene);
+        if self.cockpit.is_opening(self.painter.motion.now) {
+            self.painter.motion.look_again();
+        }
         if let Some(area) = place
             && let Some(step) = self.painter.motion.core(self.painter.core_ready)
         {
@@ -589,7 +618,7 @@ impl Skin {
             }
         } else {
             self.painter.core_ready = false;
-            if !self.painter.messages.is_empty() {
+            if !self.painter.messages.is_empty() && cockpit::width(self.canvas.cols, self.canvas.rows) == 0 {
                 self.stage.drop_core();
             }
             if self.panel == 0 {
@@ -828,15 +857,21 @@ impl Skin {
     }
 
     /// What the status bar measures, `7d 11% (1d 5h) | RAM 64% free | ctx 12k/872k (1%)`, as names and percent.
-    fn gauges(&self) -> Vec<(String, u8)> {
+    fn gauges(&self) -> Vec<Gauge> {
         let Some(composer) = self.composer else { return Vec::new() };
         let Some(row) = self.text.get(composer.end + 1) else { return Vec::new() };
         let text = Line(&row[composer.left..composer.left + composer.width]).text();
         let gauge = |part: &str| {
             let (before, after) = part.split_once('%')?;
             let from = before.rfind(|ch: char| !ch.is_ascii_digit()).map_or(0, |at| at + 1);
-            let name = format!("{}{}", part.split_whitespace().next()?, if after.trim() == "free" { " free" } else { "" });
-            Some((name, before[from..].parse::<u8>().ok()?.min(100)))
+            let name = match part.split_whitespace().next()? {
+                "5h" => "5 hours",
+                "7d" => "7 days",
+                "RAM" => "memory",
+                "ctx" => "context",
+                other => other,
+            };
+            Some(Gauge { name: name.into(), percent: before[from..].parse::<u8>().ok()?.min(100), is_free: after.trim() == "free" })
         };
         text.split(" | ").skip(1).filter_map(gauge).collect()
     }
@@ -1206,7 +1241,10 @@ mod tests {
                 if piece == "\x1b8" && !skin.screen.cursor_saved {
                     continue;
                 }
-                if !whole && dice.roll(3) == 0 {
+                if is_wide && !whole {
+                    // Codex cannot write next to its own columns.
+                    piece = format!("\x1b[{};{}H{piece}", 1 + dice.roll(tall), 1 + dice.roll(wide - 60));
+                } else if !whole && dice.roll(3) == 0 {
                     piece = format!("\x1b[{};{}H{piece}", 1 + dice.roll(tall + 2), 1 + dice.roll(wide + 2));
                 }
                 match dice.roll(60) {
@@ -1928,7 +1966,8 @@ mod tests {
     #[test]
     fn the_deck_knows_what_the_status_bar_measures() {
         let skin = at_work(&[(28, "  GPT-6.3 Astra | 7d 11% (1d 5h) | RAM 64% free | ctx 0/872k (3%)")], false);
-        assert_eq!(skin.gauges(), [("7d".to_string(), 11), ("RAM free".to_string(), 64), ("ctx".to_string(), 3)]);
+        let known: Vec<_> = skin.gauges().into_iter().map(|gauge| (gauge.name, gauge.percent, gauge.is_free)).collect();
+        assert_eq!(known, [("7 days".to_string(), 11, false), ("memory".to_string(), 64, true), ("context".to_string(), 3, false)]);
         assert!(at_work(&[], false).gauges().is_empty());
     }
 

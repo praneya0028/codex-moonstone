@@ -57,7 +57,7 @@ recap_2026_seen = true
 }
 
 // With COCKPIT=1 our window is wider, so Codex gets the same columns next to the cockpit.
-const cockpit = (cols, rows) => cols >= 150 && rows >= 28 ? Math.min(54, Math.max(40, Math.floor(cols / 4))) : 0
+const cockpit = (cols, rows) => cols >= 150 && rows >= 28 ? 40 : 0
 function around(cols, rows) {
   for (let all = cols; all < cols + 60; all++) if (all - cockpit(all, rows) === cols) return all
   return cols

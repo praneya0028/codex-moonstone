@@ -409,8 +409,16 @@ impl App {
             return true;
         }
         if !self.skin.deck.is_open() {
-            let click = |part: &&[u8]| keys::mouse(part).is_some_and(|mouse| mouse.is_left_down() && self.skin.stage.is_at(mouse.x, mouse.y));
-            let is_wanted = self.skin.is_deck_free() && !self.skin.pictures.is_open() && (keys::is_deck(key) || keys::parts(key).iter().any(click));
+            let parts = keys::parts(key);
+            let mut clicks = parts.iter().filter_map(|part| keys::mouse(part)).filter(|mouse| mouse.is_left_down()).map(|mouse| (mouse.x, mouse.y));
+            let click = clicks.next().filter(|_| !self.skin.pictures.is_open());
+            let is_there = self.skin.screen.alternate && !self.skin.screen.away;
+            if is_there && (keys::is_cockpit(key) || click.is_some_and(|(x, y)| self.skin.is_door(x, y))) {
+                self.turn_cockpit(time);
+                return true;
+            }
+            let is_asked = keys::is_deck(key) || click.is_some_and(|(x, y)| self.skin.stage.is_at(x, y) || self.skin.is_deck_mark(x, y));
+            let is_wanted = self.skin.is_deck_free() && !self.skin.pictures.is_open() && is_asked;
             if is_wanted {
                 self.open_deck(Page::Main, time);
             }
@@ -506,6 +514,15 @@ impl App {
         self.skin.stage.cast(avatar.name);
     }
 
+    /// The next tab starts the way you leave it.
+    fn turn_cockpit(&mut self, time: i64) {
+        let size = pty::size();
+        if cockpit::width(size.ws_col as usize, size.ws_row as usize) == 0 || self.config.is_on("zen") {
+            return self.voice.note("the side panel needs a wider window: 150 columns and 28 rows", time);
+        }
+        self.flip("cockpit", time);
+    }
+
     /// A switch works at once and stays like that.
     fn flip(&mut self, name: &str, time: i64) {
         let on = self.config.flip(name);
@@ -515,9 +532,9 @@ impl App {
             "hud" => painter.hud = on,
             "zen" => {
                 painter.zen = on;
-                self.resize();
+                self.fit();
             }
-            "cockpit" => self.resize(),
+            "cockpit" => self.fit(),
             "sound" => self.sound.turn(on),
             "speak" => {
                 self.speaker.on = on;
@@ -786,8 +803,11 @@ impl App {
     }
 
     fn fit(&mut self) {
-        if self.panel(pty::size()) != self.skin.panel {
-            self.resize();
+        let size = pty::size();
+        if self.panel(size) != self.skin.panel {
+            self.share(size);
+            // What stood there goes at once, and not only when Codex has drawn again.
+            self.repaint(now());
         }
     }
 
@@ -825,8 +845,13 @@ impl App {
     fn resize(&mut self) {
         let size = pty::size();
         self.skin.resize(size.ws_col as usize, size.ws_row as usize);
-        self.skin.panel = self.panel(size);
         self.skin.pictures.cell = cell_size(size);
+        self.share(size);
+    }
+
+    /// Gives Codex the columns that the cockpit leaves.
+    fn share(&mut self, size: libc::winsize) {
+        self.skin.panel = self.panel(size);
         self.child.resize(narrow(size, self.skin.panel));
     }
 
