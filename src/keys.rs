@@ -122,6 +122,11 @@ pub fn is_enter(input: &[u8]) -> bool {
     matches!(input, b"\r" | b"\x1b[13u" | b"\x1b[13;1u" | b"\x1b[13;1:1u")
 }
 
+/// Ctrl+K, which opens the deck.
+pub fn is_deck(input: &[u8]) -> bool {
+    matches!(input, b"\x0b" | b"\x1b[107;5u" | b"\x1b[107;5:1u")
+}
+
 /// Ctrl+C on its own.
 pub fn is_interrupt(input: &[u8]) -> bool {
     matches!(input, b"\x03" | b"\x1b[99;5u" | b"\x1b[99;5:1u")

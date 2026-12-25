@@ -343,6 +343,7 @@ impl Voice {
     }
 
     fn show(&mut self, skin: &mut Skin, now: i64) {
+        skin.painter.motion.hearing = self.level.filter(|_| self.state == State::Recording);
         let count = self.heard.chars().count();
         match self.state {
             State::Painting => {

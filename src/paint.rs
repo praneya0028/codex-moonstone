@@ -18,6 +18,7 @@ const MIN_PANE: usize = 20;
 const MAX_FOOTER_ROWS: usize = 5;
 /// Columns of the small face.
 const FACE: usize = 2;
+const TAIL: usize = 24;
 /// The live wave: its columns, in a wide window too, the free ones on its right, and how wide the box must be for it.
 const PULSE: usize = 36;
 const PULSE_WIDE: usize = 52;
@@ -126,6 +127,10 @@ pub struct Painter {
     pub counting: bool,
     /// The row where the last answer starts.
     pub answer: Option<usize>,
+    /// A side chat or another panel of Codex is open.
+    pub is_split: bool,
+    /// The start of the last line of an answer that is still being written.
+    pub tail: String,
 }
 
 /// Everything one frame needs.
@@ -349,10 +354,13 @@ impl Painter {
         self.wishes.clear();
         self.needs_you = false;
         self.core_size = None;
+        self.tail.clear();
         self.in_core = false;
         self.question.clear();
         let mut working = false;
-        for pane in frame.panes() {
+        let panes = frame.panes();
+        self.is_split = panes.len() > 1;
+        for pane in panes {
             working |= self.pane(frame, out, pane);
         }
         // Its working line goes when the answer starts to arrive. The turn is over when the title says so too.
@@ -361,7 +369,7 @@ impl Painter {
         // A menu you opened yourself is not a question to you.
         self.needs_you &= self.motion.is_busy();
         self.motion.move_companion(self.in_core, self.messages.is_empty());
-        self.pulse_low &= self.motion.is_busy() || self.motion.talking;
+        self.pulse_low &= self.motion.pulse().is_some();
         for wish in &mut self.wishes {
             if let Look::Companion(pose) = &mut wish.look {
                 *pose = self.motion.pose(self.needs_you);
@@ -380,6 +388,9 @@ impl Painter {
         let view = if composer.is_some() { None } else { self.find_view(frame, pane) };
         let end = composer.map(|block| block.start).or(view.map(|view| view.0)).unwrap_or(rows);
         selections(frame, out, pane);
+        if pane.left > 0 {
+            tab(frame, out, pane);
+        }
         let messages: Vec<&Block> = blocks.iter().filter(|block| Some(**block) != composer && (Some(block.bg) == self.message || frame.theme.is_sent(block.bg))).collect();
         for (i, block) in messages.iter().enumerate() {
             self.messages.push((pane.left, block.width, block.start, block.end));
@@ -513,15 +524,22 @@ impl Painter {
                 _ => {}
             }
         }
+        if live {
+            let is_written = frame.running && self.motion.is_busy() && working.is_none() && self.answer.is_some();
+            let last = (0..end).rev().map(|y| frame.row(pane, y).trimmed()).find(|text| !text.is_empty()).filter(|_| is_written);
+            self.tail = last.unwrap_or_default().chars().take(TAIL).collect();
+        }
         if live && !frame.speaking {
             self.fade_in(frame, out, pane, last);
         }
+        self.track(frame, out, pane, end, working.map(|(y, _)| y));
         self.face(frame, out, pane, working.map(|(y, _)| y));
         working.is_some()
     }
 
     fn fade_in(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, end: usize) {
         let (Some(background), Some(foreground)) = (frame.theme.background, frame.theme.foreground) else { return };
+        let mut head = None;
         for y in 0..end {
             for x in 0..pane.width {
                 let age = self.motion.age(y, x);
@@ -529,6 +547,12 @@ impl Painter {
                     continue;
                 }
                 let cell = &mut out.cells[frame.at(pane, x, y)];
+                if age < 0.0 {
+                    *cell = Cell::default().bg(cell.bg);
+                    self.motion.keep(80);
+                    continue;
+                }
+                head = if cell.is(' ') { head } else { Some((x, y)) };
                 let color = if cell.fg.is_none() { foreground } else { cell.fg };
                 if cell.is(' ') || cell.has(DIM) || !color.is_rgb() {
                     continue;
@@ -536,8 +560,17 @@ impl Painter {
                 let behind = if cell.bg.is_rgb() { cell.bg } else { background };
                 // It arrives in the light of the moment and settles into its own color.
                 cell.fg = behind.mix(self.motion.shimmer(frame.theme, x).mix(color, age), 0.35 + 0.65 * age);
+                if let Some(sign) = self.motion.sign(y, x, age).filter(|_| cell.width == 1 && cell.column().is_alphanumeric() && cell.link == 0) {
+                    cell.set(sign);
+                }
                 self.motion.keep(80);
             }
+        }
+        // A point of light goes ahead of the words.
+        let Some((x, y)) = head.filter(|&(x, _)| !self.tail.is_empty() && (INPUT_COLUMN..pane.width).contains(&(x + 1))) else { return };
+        let next = frame.at(pane, x + 1, y);
+        if out.cells[next].is(' ') && out.cells[next].width == 1 {
+            out.cells[next] = Cell::of(BULLET).fg(self.motion.shimmer(frame.theme, x)).bg(out.cells[next].bg);
         }
     }
 
@@ -615,11 +648,48 @@ impl Painter {
         self.prose(frame, out, pane, y);
     }
 
+    /// A thin line in the empty first column ties your message, every step and the answer together. While Codex works, energy runs
+    /// down along it.
+    fn track(&self, frame: &Frame, out: &mut Grid, pane: Pane, end: usize, working: Option<usize>) {
+        if !self.hud || self.zen {
+            return;
+        }
+        let palette = &frame.theme.palette;
+        let quiet = frame.theme.background.map_or(palette.rule, |back| back.mix(palette.rule, 0.7));
+        let sent = |y: usize| self.messages.iter().any(|&(left, _, first, last)| left == pane.left && (first..=last).contains(&y));
+        let newest = self.messages.iter().filter(|message| message.0 == pane.left).map(|message| message.3).max().unwrap_or(0);
+        let mut from: Option<usize> = None;
+        for y in 0..end {
+            let mark = out.cells[frame.at(pane, 0, y)];
+            let is_step = Some(y) == working || mark.is(BULLET) || mark.is('✔') || mark.is(MOON) || (self.answer == Some(y) && y >= newest);
+            if sent(y) {
+                from = Some(y);
+            } else if is_step {
+                if let Some(first) = from {
+                    let free = |y: usize| [0, 1].iter().all(|&x| frame.cell(pane, x, y).is(' ') && out.cells[frame.at(pane, x, y)].is(' ') && !frame.cell(pane, x, y).has(LOCKED));
+                    if (first + 1..y).all(free) {
+                        for row in first + 1..y {
+                            let light = if row > newest { self.motion.flow(row) } else { 0.0 };
+                            let cell = &mut out.cells[frame.at(pane, 0, row)];
+                            cell.set('│');
+                            cell.fg = quiet.mix(frame.theme.glow(row as f64 / 40.0), light);
+                        }
+                    }
+                }
+                from = (!mark.is(MOON)).then_some(y);
+            } else if !mark.is(' ') {
+                from = None;
+            }
+        }
+    }
+
     /// Your assistant thinks on the busy line and speaks where its answer starts, in the place of the mark there.
     fn face(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, working: Option<usize>) {
         let sent = self.messages.iter().filter(|message| message.0 == pane.left).map(|message| message.3).max().unwrap_or(0);
         let Some(y) = working.or(self.answer.filter(|&y| y >= sent)) else { return };
-        let is_one = !self.wishes.iter().any(|wish| matches!(wish.look, Look::Face(_)));
+        // It is where you are: with a side chat open, in the one you write in.
+        let is_here = pane.width == frame.source.cols || !frame.cursor.visible || (pane.left..pane.left + pane.width).contains(&frame.cursor.x);
+        let is_one = is_here && !self.wishes.iter().any(|wish| matches!(wish.look, Look::Face(_)));
         let is_free = frame.cell(pane, 1, y).is(' ') && !frame.cells(pane, y, 0, FACE).iter().any(|cell| cell.has(LOCKED));
         if self.pictures && is_one && is_free {
             out.cells[frame.at(pane, 0, y)] = Cell::default();
@@ -1030,6 +1100,20 @@ impl Painter {
                     out.cells[frame.at(pane, plan - 2, y)] = Cell::of('⏸').fg(palette.plan);
                 }
             }
+        }
+    }
+}
+
+/// The tab of a side chat: the same quiet accent as everywhere.
+fn tab(frame: &Frame, out: &mut Grid, pane: Pane) {
+    let palette = &frame.theme.palette;
+    for x in 0..pane.width {
+        let i = frame.at(pane, x, 0);
+        if frame.source.cells[i].bg.is_vivid() {
+            let cell = &mut out.cells[i];
+            cell.bg = frame.theme.message.map_or(Color::NONE, |sheet| sheet.mix(palette.menu, CHOSEN));
+            cell.fg = palette.menu;
+            cell.at = (cell.at & !DIM) | BOLD;
         }
     }
 }

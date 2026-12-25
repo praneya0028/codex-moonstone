@@ -29,6 +29,14 @@ impl Sound {
         Sound { on, ..Sound::default() }
     }
 
+    /// Lets you hear it when you switch it on.
+    pub fn turn(&mut self, on: bool) {
+        self.on = on;
+        if on {
+            play("Tink");
+        }
+    }
+
     /// Looks at what Codex is doing now. `away` is unknown in terminals that do not report their focus.
     pub fn watch(&mut self, busy: bool, asking: bool, away: Option<bool>, now: i64) -> Option<News> {
         let done = if busy || asking { None } else { self.busy_since.take() };

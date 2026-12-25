@@ -14,6 +14,17 @@ const SETTLE_MS: i64 = 480;
 const REVEAL_MS: f64 = 240.0;
 const WAKE_MS: i64 = 900;
 const FADE_MS: i64 = 260;
+/// For the first part of that time a letter is still a sign.
+const SIGN: f64 = 0.13;
+/// A letter takes this long to flow in, and all that come at once not longer than that.
+const LETTER_MS: f64 = 3.0;
+const LUMP_MS: i64 = 200;
+/// The energy on the track: rows a second, how long its tail is, and the rows between two of them.
+const FLOW_SPEED: f64 = 20.0;
+const FLOW_TAIL: f64 = 7.0;
+const FLOW_APART: f64 = 26.0;
+const DONE_SPEED: f64 = 85.0;
+const DONE_TAIL: f64 = 22.0;
 const NAME_MS: i64 = 3000;
 /// The phases of the moon, from new to full and back.
 const SPINNER: [char; 8] = ['○', '◔', '◑', '◕', '●', '◕', '◑', '◔'];
@@ -91,6 +102,8 @@ pub struct Motion {
     /// The verb of each finished line, and when it was finished here.
     names: HashMap<String, (usize, Option<i64>)>,
     flow: Option<Flow>,
+    /// When the last letter that has arrived is on the screen.
+    flows_until: i64,
     /// The column of the cursor, and when it last moved.
     cursor: Option<usize>,
     typed_at: i64,
@@ -98,6 +111,8 @@ pub struct Motion {
     pub key_at: i64,
     /// How much new text has just arrived, from 0 to 1.
     energy: f64,
+    /// How loud you are while the microphone is open, from 0 to 1.
+    pub hearing: Option<f64>,
     /// Your assistant is speaking.
     pub talking: bool,
     /// The large reactor: when it started, how far it has turned and until when it keeps turning.
@@ -336,6 +351,26 @@ impl Motion {
         self.settled_at > 0 && now - self.settled_at < JUST_MS
     }
 
+    /// How bright the track is in this row, from 0 to 1. Energy runs down along it while Codex works.
+    pub fn flow(&self, y: usize) -> f64 {
+        if self.still {
+            return 0.0;
+        }
+        let Some(since) = self.going() else {
+            // Once it is done, light runs through all of it.
+            let behind = (self.now - self.settled_at) as f64 / 1000.0 * DONE_SPEED - y as f64;
+            return if self.settled_at > 0 && (0.0..DONE_TAIL).contains(&behind) { 1.0 - behind / DONE_TAIL } else { 0.0 };
+        };
+        let head = (self.now - since) as f64 / 1000.0 * FLOW_SPEED;
+        let behind = (head - y as f64).rem_euclid(FLOW_APART);
+        (1.0 - behind / FLOW_TAIL).max(0.0)
+    }
+
+    /// What a letter looks like in its first moment: always the same sign in the same place, so it never flickers.
+    pub fn sign(&self, y: usize, x: usize, age: f64) -> Option<char> {
+        (age < SIGN && !self.still).then(|| SIGNS[(x * 7 + y * 13) % SIGNS.len()])
+    }
+
     pub fn is_in_core(&self) -> bool {
         self.core_since.is_some() && self.moved_at.is_none()
     }
@@ -355,11 +390,17 @@ impl Motion {
 
     /// The live wave: how much happens and where it is in its turn.
     pub fn pulse(&self) -> Option<(u8, u8)> {
-        if self.still || !(self.talking || self.is_going()) {
+        if self.still || !(self.talking || self.hearing.is_some() || self.is_going()) {
             return None;
         }
         let time = self.now as f64 / 1000.0;
-        let strength = if self.talking { 0.6 + 0.4 * (time * 9.0).sin() * (time * 5.3).sin() } else { 0.22 + 0.1 * (time * 2.1).sin() + 0.7 * self.energy };
+        let strength = if let Some(loud) = self.hearing {
+            (0.12 + loud * 1.3).min(1.0)
+        } else if self.talking {
+            0.6 + 0.4 * (time * 9.0).sin() * (time * 5.3).sin()
+        } else {
+            0.22 + 0.1 * (time * 2.1).sin() + 0.7 * self.energy
+        };
         Some(((strength * (PULSE_LEVELS - 1) as f64).round() as u8, (self.now / STEP % PULSE_TURN as i64) as u8))
     }
 
@@ -437,13 +478,15 @@ impl Motion {
                 if earlier.is_none() && !fresh {
                     continue;
                 }
-                arrived += if fresh { row[same..].iter().filter(|ch| !ch.is_whitespace()).count() } else { 0 };
+                let first = arrived;
+                arrived += if fresh { row.iter().rposition(|ch| !ch.is_whitespace()).map_or(0, |last| (last + 1).saturating_sub(same)) } else { 0 };
                 born[y] = (0..row.len())
                     .map(|x| {
                         if x < same {
                             earlier.map_or(0, |born| born[x])
                         } else if fresh {
-                            self.now
+                            // First its place in this lump of text. The time follows when all of it is counted.
+                            -((first + x - same) as i64) - 1
                         } else {
                             0
                         }
@@ -451,14 +494,23 @@ impl Motion {
                     .collect();
             }
         }
+        // A lump of text flows in from left to right, a long one faster.
+        // The next lump waits for the last one, but nothing is ever later than this.
+        let latest = self.now + LUMP_MS;
+        let start = self.flows_until.clamp(self.now, latest);
+        let step = LETTER_MS.min((latest - start) as f64 / arrived.max(1) as f64);
+        for time in born.iter_mut().flatten().filter(|time| **time < 0) {
+            *time = start + ((-*time - 1) as f64 * step) as i64;
+        }
+        self.flows_until = start + (arrived as f64 * step) as i64;
         self.energy = (self.energy + arrived as f64 / ENERGY_FULL).min(1.0);
         self.flow = Some(Flow { rows, born });
     }
 
-    /// From 0, just arrived, to 1, settled.
+    /// From 0, just arrived, to 1, settled. Below 0 it is still on its way.
     pub fn age(&self, y: usize, x: usize) -> f64 {
-        let born = self.flow.as_ref().and_then(|flow| flow.born.get(y)?.get(x).copied()).unwrap_or(0);
-        if born > 0 && self.now - born < FADE_MS { (self.now - born) as f64 / FADE_MS as f64 } else { 1.0 }
+        let born = self.flow.as_ref().and_then(|flow| flow.born.get(y)?.get(x)).copied().unwrap_or(0);
+        if born == 0 { 1.0 } else { ((self.now - born) as f64 / FADE_MS as f64).min(1.0) }
     }
 }
 

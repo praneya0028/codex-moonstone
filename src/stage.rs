@@ -133,6 +133,20 @@ impl Stage {
         core.ready[..CORE_BOOT + 1].iter().all(Option::is_some)
     }
 
+    /// Another companion comes.
+    pub fn cast(&mut self, name: &'static str) {
+        if self.name != name {
+            (self.name, self.core, self.kept_size) = (name, None, 0);
+            self.kept.clear();
+            self.is_old = [true; ACTORS];
+        }
+    }
+
+    /// Whether your assistant is there, large or small.
+    pub fn is_at(&self, x: usize, y: usize) -> bool {
+        [0, 3].iter().filter_map(|&actor| self.shown[actor]).any(|Wish { area: (left, top, cols, rows), .. }| (left..left + cols).contains(&x) && (top..top + rows).contains(&y))
+    }
+
     /// It is only needed on an empty screen.
     pub fn drop_core(&mut self) {
         self.core = None;

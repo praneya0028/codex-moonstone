@@ -178,22 +178,9 @@ impl Picture {
             rows.push(0);
             rows.extend_from_slice(row);
         }
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut chunk = |name: &[u8; 4], data: &[u8]| {
-            png.extend((data.len() as u32).to_be_bytes());
-            let start = png.len();
-            png.extend_from_slice(name);
-            png.extend_from_slice(data);
-            let sum = crc(&png[start..]);
-            png.extend(sum.to_be_bytes());
-        };
-        let [w, h] = [self.width, self.height].map(|side| (side as u32).to_be_bytes());
-        chunk(b"IHDR", &[&w[..], &h[..], &[8, 3, 0, 0, 0]].concat());
-        chunk(b"PLTE", &palette.iter().flat_map(|color| [color[0], color[1], color[2]]).collect::<Vec<_>>());
-        chunk(b"tRNS", &palette.iter().map(|color| color[3]).collect::<Vec<_>>());
-        chunk(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&rows, 7));
-        chunk(b"IEND", b"");
-        png
+        let colors = palette.iter().flat_map(|color| [color[0], color[1], color[2]]).collect();
+        let solid = palette.iter().map(|color| color[3]).collect();
+        file((self.width, self.height), 3, &[(b"PLTE", colors), (b"tRNS", solid)], &rows, 7)
     }
 }
 
@@ -276,8 +263,50 @@ fn palette(pixels: &[[u8; 4]]) -> (Vec<[u8; 4]>, Vec<u8>) {
     (palette, shade_of.iter().map(|shade| color_of[*shade as usize]).collect())
 }
 
+const SUMS: [u32; 256] = {
+    let mut sums = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let (mut sum, mut bit) = (i as u32, 0);
+        while bit < 8 {
+            sum = if sum & 1 == 1 { sum >> 1 ^ 0xedb8_8320 } else { sum >> 1 };
+            bit += 1;
+        }
+        sums[i] = sum;
+        i += 1;
+    }
+    sums
+};
+
 fn crc(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(!0u32, |sum, byte| (0..8).fold(sum ^ *byte as u32, |sum, _| if sum & 1 == 1 { sum >> 1 ^ 0xedb8_8320 } else { sum >> 1 }))
+    !bytes.iter().fold(!0, |sum: u32, byte| sum >> 8 ^ SUMS[((sum ^ *byte as u32) & 0xff) as usize])
+}
+
+/// A PNG file: its size, its kind of pixels, what else belongs to it and its rows, each with a zero in front.
+fn file(size: (usize, usize), kind: u8, more: &[(&[u8; 4], Vec<u8>)], rows: &[u8], effort: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |name: &[u8; 4], data: &[u8]| {
+        png.extend((data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend_from_slice(name);
+        png.extend_from_slice(data);
+        let sum = crc(&png[start..]);
+        png.extend(sum.to_be_bytes());
+    };
+    let [w, h] = [size.0, size.1].map(|side| (side as u32).to_be_bytes());
+    chunk(b"IHDR", &[&w[..], &h[..], &[8, kind, 0, 0, 0]].concat());
+    for (name, data) in more {
+        chunk(name, data);
+    }
+    chunk(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(rows, effort));
+    chunk(b"IEND", b"");
+    png
+}
+
+/// A picture of a video. It has to be ready for the next one, so it is only packed a little.
+pub fn photo(pixels: &[u8], size: (usize, usize)) -> Vec<u8> {
+    let rows: Vec<u8> = pixels.chunks(size.0 * 3).flat_map(|row| std::iter::once(0).chain(row.iter().copied())).collect();
+    file(size, 2, &[], &rows, 1)
 }
 
 /// Draws a companion by name.

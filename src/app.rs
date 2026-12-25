@@ -7,19 +7,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::answers::Answers;
 use crate::avatar::Avatar;
-use crate::config::Config;
+use crate::config::{self, Config};
+use crate::deck::{Act, Page};
 use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
-use crate::skin::Skin;
+use crate::skin::{PLAY, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
 use crate::voice::{Room, Voice};
-use crate::{keys, launch, paste};
+use crate::{keys, launch, paste, player};
 
 const FRAME_MS: i64 = 33;
-/// The end of a frame can arrive in two halves. If the second one does not come, it was something else.
-const HOLD_MS: i64 = 10;
 /// Codex hands the screen back right after Ctrl+Z. Later than this it leaves for another reason.
 const SUSPEND_MS: i64 = 500;
 /// It still sends a few last bytes then. Wait until it is quiet, but not longer than it waits for the shell, which is a second.
@@ -35,8 +34,12 @@ const WAITED_MS: i64 = 1500;
 const STOPPED_MS: i64 = 3000;
 /// F13, as terminals with the newer keyboard protocol send it.
 const NO_KEY: &[u8] = b"\x1b[57376u";
+/// Ctrl+/, with which Codex goes from the main chat to the side chat and back.
+const SWITCH_SIDE: &[u8] = b"\x1b[47;5u";
 /// One more Esc directly after that is only haste. In the empty box it would start to change an old message.
 const HASTE_MS: i64 = 500;
+const COMMAND_MS: i64 = 2000;
+const REST_MS: i64 = 700;
 const CLEARED: &str = "cleared · ↑ brings it back";
 
 /// Milliseconds that only ever go forward, also when the clock of the computer is set back.
@@ -68,6 +71,7 @@ struct App {
     /// Codex works on your message or asks you something.
     at_work: bool,
     pasting: bool,
+    swallows: bool,
     sound: Sound,
     speaker: Speaker,
     greeted: bool,
@@ -82,6 +86,11 @@ struct App {
     answers: Answers,
     /// The end of the last read.
     tail: Vec<u8>,
+    config: Config,
+    helper: Option<PathBuf>,
+    /// A command from the deck that Codex has in its box soon, and until when to wait for that.
+    command: Option<(&'static str, i64)>,
+    rests_until: i64,
 }
 
 /// Runs Codex under the look and returns its exit code.
@@ -103,11 +112,12 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.folder = launch::folder(args);
     skin.has_voice = config.is_on("voice") && helper.is_some();
     (skin.name, skin.you) = (config.name.clone(), config.you.clone());
+    (skin.deck.theme, skin.deck.avatar, skin.deck.on) = (config.theme.clone(), config.avatar.clone(), config.switches());
     let mut app = App {
         child,
         raw,
         skin,
-        voice: Voice::new(helper.filter(|_| config.is_on("voice"))),
+        voice: Voice::new(helper.clone().filter(|_| config.is_on("voice"))),
         recall: Recall::default(),
         input: Vec::new(),
         suspend_until: 0,
@@ -122,6 +132,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         cleared_at: 0,
         at_work: false,
         pasting: false,
+        swallows: false,
         sound: Sound::new(config.is_on("sound")),
         speaker: Speaker::new(config.is_on("speak"), config.speaker.clone()),
         greeted: false,
@@ -132,6 +143,10 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         asked_at: 0,
         answers: Answers::default(),
         tail: Vec::new(),
+        config: config.clone(),
+        helper,
+        command: None,
+        rests_until: 0,
     };
     // Whatever fails in our own code, the session goes on. From then on it is Codex and nothing else.
     let code = loop {
@@ -142,6 +157,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     };
     app.voice.close();
     app.speaker.hush();
+    app.skin.player.shut();
     if pty::in_foreground() {
         app.raw.off();
     }
@@ -201,6 +217,7 @@ impl App {
         self.skin.note = None;
         self.ask_twice = false;
         self.speaker.live = false;
+        self.skin.player.shut();
         (self.frame_at, self.esc_until) = (None, None);
     }
 
@@ -217,6 +234,7 @@ impl App {
 
     fn hang_up(&mut self) -> i32 {
         self.voice.close();
+        self.skin.player.shut();
         std::process::exit(129)
     }
 
@@ -248,9 +266,14 @@ impl App {
     }
 
     fn typed(&mut self, key: &[u8], time: i64) {
+        if self.swallows {
+            self.swallow_paste(key);
+            return;
+        }
         self.skin.notice(key, time);
         // You always have the first word.
         if !keys::is_quiet(key) {
+            self.command = None;
             self.speaker.hush();
             self.voice.forget(CLEARED);
         }
@@ -272,6 +295,9 @@ impl App {
                     b"\r" => self.skin.pictures.send(&self.skin.screen, self.skin.composer),
                     _ => {}
                 }
+            }
+            if self.is_for_deck(key, time) {
+                return self.repaint(time);
             }
             (rest, changed) = self.skin.pictures.handle(key, time);
             if changed {
@@ -299,10 +325,14 @@ impl App {
             return self.input.extend_from_slice(key);
         }
         if keys::is_enter(key)
-            && let Some(letters) = self.skin.talk_command()
+            && let Some((command, letters)) = self.skin.own_command()
         {
             self.input.extend(std::iter::repeat_n(0x7f, letters));
-            return self.talk(time);
+            if command == TALK {
+                return self.talk(time);
+            }
+            self.open_deck(if command == PLAY { Page::Videos } else { Page::Main }, time);
+            return self.repaint(time);
         }
         if self.voice.handle(key, &mut self.skin, time, &mut self.input) || self.holds_escape(key, time) {
             return;
@@ -316,6 +346,128 @@ impl App {
             // Codex did not act on it, and now something else is going on.
             self.suspend_until = 0;
         }
+    }
+
+    /// The deck opens with its key and with a click on your assistant. While it is open, all keys and clicks are for it.
+    fn is_for_deck(&mut self, key: &[u8], time: i64) -> bool {
+        // The key was meant for our panel. It must not answer the question that has just taken its place.
+        if time < self.rests_until && !keys::is_passive(key) {
+            self.swallow_paste(key);
+            return true;
+        }
+        if !self.skin.enabled {
+            return false;
+        }
+        if self.skin.player.is_open() {
+            if !self.swallow_paste(key) {
+                self.skin.player.handle(key);
+                self.pass_reports(key);
+            }
+            return true;
+        }
+        if !self.skin.deck.is_open() {
+            let click = |part: &&[u8]| keys::mouse(part).is_some_and(|mouse| mouse.is_left_down() && self.skin.stage.is_at(mouse.x, mouse.y));
+            let is_wanted = self.skin.is_deck_free() && !self.skin.pictures.is_open() && (keys::is_deck(key) || keys::parts(key).iter().any(click));
+            if is_wanted {
+                self.open_deck(Page::Main, time);
+            }
+            return is_wanted;
+        }
+        // Pasted text could hold an Enter. Only a dropped video means something here.
+        if self.swallow_paste(key) {
+            if let Some(file) = paste::video(key).filter(|_| self.skin.deck.takes_videos()) {
+                self.play(file, time);
+            }
+            return true;
+        }
+        self.pass_reports(key);
+        for act in self.skin.deck.handle(key, time) {
+            self.act(act, time);
+        }
+        true
+    }
+
+    /// Codex still wants to know what the terminal says by itself.
+    fn pass_reports(&mut self, key: &[u8]) {
+        for part in keys::parts(key).into_iter().filter(|part| keys::is_report(part) && keys::mouse(part).is_none()) {
+            self.input.extend_from_slice(part);
+        }
+    }
+
+    fn open_deck(&mut self, page: Page, time: i64) {
+        self.skin.deck.videos = player::videos_in(&self.skin.folder);
+        self.skin.deck.show(page, time);
+    }
+
+    fn play(&mut self, file: PathBuf, time: i64) {
+        self.skin.deck.shut();
+        match () {
+            _ if !self.skin.painter.pictures => self.voice.note("Video needs a terminal with pictures, such as kitty or Ghostty", time),
+            _ if !player::is_ready() => self.voice.note("Video needs ffmpeg: brew install ffmpeg", time),
+            _ => self.skin.player.show(file, time),
+        }
+    }
+
+    fn act(&mut self, act: Act, time: i64) {
+        match act {
+            Act::Side if self.skin.painter.is_split => self.input.extend_from_slice(SWITCH_SIDE),
+            Act::Side => self.order("/side", time),
+            Act::Command(command) => self.order(command, time),
+            Act::Talk if self.skin.has_voice => self.talk(time),
+            Act::Talk => self.voice.note("Live talk needs macOS 26, and Voice switched on", time),
+            Act::Try(name, value) => self.wear(name, value),
+            Act::Keep(name, value) => {
+                self.wear(name, value);
+                let kept = if name == "theme" { &mut self.skin.deck.theme } else { &mut self.skin.deck.avatar };
+                *kept = value.into();
+                let _ = config::set(name, &format!("\"{value}\""));
+            }
+            Act::Flip(name) => self.flip(name),
+            Act::Play(file) => self.play(file, time),
+            Act::Page(_) => {}
+        }
+    }
+
+    /// Types a command. Its Enter follows when Codex has it in the box.
+    fn order(&mut self, command: &'static str, time: i64) {
+        keys::paste(command, &mut self.input);
+        self.command = Some((command, time + COMMAND_MS));
+    }
+
+    fn wear(&mut self, name: &str, value: &str) {
+        if name == "theme" {
+            return self.skin.theme.restyle(value);
+        }
+        let avatar = Avatar::named(value);
+        self.skin.painter.avatar = Some(avatar);
+        self.skin.stage.cast(avatar.name);
+    }
+
+    /// A switch works at once and stays like that.
+    fn flip(&mut self, name: &str) {
+        let on = self.config.flip(name);
+        let painter = &mut self.skin.painter;
+        match name {
+            "motion" => painter.motion.still = !on,
+            "hud" => painter.hud = on,
+            "zen" => painter.zen = on,
+            "sound" => self.sound.turn(on),
+            "speak" => {
+                self.speaker.on = on;
+                self.greeted = true;
+                self.speaker.say(&persona::ready(&self.skin.you));
+            }
+            "wait_for_me" => self.wait_for_me = on,
+            "ask_twice" => self.ask_twice = on,
+            "voice" => {
+                self.voice.close();
+                self.voice = Voice::new(self.helper.clone().filter(|_| on));
+                self.skin.has_voice = on && self.helper.is_some();
+            }
+            _ => {}
+        }
+        self.skin.deck.on = self.config.switches();
+        let _ = config::set(name, &on.to_string());
     }
 
     /// Starts the conversation.
@@ -334,7 +486,7 @@ impl App {
         match () {
             _ if self.speaker.is_talking() => Room::Speaking,
             _ if self.at_work => Room::Busy,
-            _ if self.here == Some(false) || !self.skin.is_box_empty() || self.skin.is_codex_talking() => Room::Taken,
+            _ if self.here == Some(false) || self.skin.deck.is_open() || self.skin.player.is_open() || !self.skin.is_box_empty() || self.skin.is_codex_talking() => Room::Taken,
             _ => Room::Free,
         }
     }
@@ -351,6 +503,9 @@ impl App {
 
     /// What follows from the screen Codex shows now.
     fn look(&mut self, time: i64) {
+        if std::mem::take(&mut self.skin.interrupted) {
+            self.rests_until = time + REST_MS;
+        }
         let painter = &self.skin.painter;
         let news = self.sound.watch(painter.motion.is_busy(), painter.needs_you, self.here.map(|here| !here), time);
         let at_work = painter.motion.is_busy() || painter.needs_you;
@@ -382,6 +537,17 @@ impl App {
                 None => {}
             }
         }
+        if let Some((command, until)) = self.command
+            && (time > until || self.skin.holds(command))
+        {
+            self.command = None;
+            // While Codex works a question can open at any moment. That Enter has to be yours.
+            if time <= until && !self.at_work {
+                self.input.push(b'\r');
+            } else if time <= until {
+                self.voice.note("press enter to go", time);
+            }
+        }
         let is_talking = self.speaker.is_talking();
         let painter = &mut self.skin.painter;
         painter.motion.talk(is_talking, time);
@@ -390,6 +556,13 @@ impl App {
             self.waited_at = time;
             self.input.extend_from_slice(NO_KEY);
         }
+    }
+
+    /// A long paste arrives in pieces. When a panel of ours took its start, the rest must not reach Codex as keys.
+    fn swallow_paste(&mut self, key: &[u8]) -> bool {
+        let is_paste = self.is_pasting(key);
+        self.swallows = self.pasting;
+        is_paste
     }
 
     /// Pasted text can hold anything and can arrive in pieces. It is never read as keys.
@@ -472,7 +645,7 @@ impl App {
     fn show(&mut self, bytes: &[u8], time: i64) {
         let mut out = Vec::with_capacity(bytes.len() * 2);
         self.skin.feed(bytes, time, &mut out);
-        self.hold_until = self.skin.is_holding().then_some(time + HOLD_MS);
+        self.hold_until = self.skin.held_until(time);
         self.print(&out);
         self.look(time);
         self.animate(time);
@@ -494,8 +667,9 @@ impl App {
         if is_due(self.hold_until) {
             self.hold_until = None;
             let mut out = Vec::new();
-            self.skin.flush(&mut out);
+            self.skin.flush(time, &mut out);
             self.print(&out);
+            self.look(time);
         }
         if is_due(self.answers.due) {
             let key = self.answers.give_up();
@@ -517,13 +691,15 @@ impl App {
             self.voice.enter(room, time);
         }
         self.speaker.live = self.voice.is_live();
-        let speaking = self.skin.speech.is_some() || (self.skin.note.is_some() && self.esc_until.is_none());
+        let speaking = self.voice.is_live() || self.skin.speech.is_some() || (self.skin.note.is_some() && self.esc_until.is_none());
         if speaking || self.voice.due(time).is_some() {
             self.voice.tick(&mut self.skin, time, &mut self.input);
             self.repaint(time);
         } else if is_due(self.frame_at) {
             self.repaint(time);
         }
+        // Whatever still has to settle always gets its next step, also when Codex says nothing more.
+        self.animate(time);
     }
 
     fn repaint(&mut self, time: i64) {
@@ -537,7 +713,11 @@ impl App {
 
     /// Codex's own terminal hides its Ctrl+Z from the shell, so stop here at the point where Codex hands the screen back.
     fn suspend(&mut self) {
-        (self.suspend_at, self.left_at, self.suspend_until) = (None, None, 0);
+        (self.suspend_at, self.left_at, self.suspend_until, self.hold_until) = (None, None, 0, None);
+        let mut out = Vec::new();
+        self.skin.flush(now(), &mut out);
+        self.print(&out);
+        self.skin.player.shut();
         self.voice.leave(&mut self.skin);
         if !self.child.signal(libc::SIGSTOP) {
             return;
@@ -596,7 +776,7 @@ impl App {
             self.show(&buffer[..size], now());
         }
         let mut out = Vec::new();
-        self.skin.flush(&mut out);
+        self.skin.flush(now(), &mut out);
         self.print(&out);
         code
     }

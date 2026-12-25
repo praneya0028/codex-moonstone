@@ -5,6 +5,7 @@ mod app;
 mod avatar;
 mod color;
 mod config;
+mod deck;
 mod grid;
 mod hud;
 mod keys;
@@ -15,6 +16,7 @@ mod paint;
 mod paste;
 mod persona;
 mod pictures;
+mod player;
 mod pty;
 mod recall;
 mod screen;
@@ -49,7 +51,9 @@ fn replay(args: &[&str]) {
     };
     let end = b"\x1b[?2026l";
     let mut seed = number(4) as i64;
-    let (mut i, mut step) = (0, 0);
+    // Cut into pieces it stops in the middle of frames, where no letter has time to arrive.
+    skin.painter.motion.still = seed != 0;
+    let mut i = 0;
     while i < raw.len() {
         let to = if seed != 0 {
             seed = (seed * 1_103_515_245 + 12345) & 0x7fff_ffff;
@@ -58,7 +62,6 @@ fn replay(args: &[&str]) {
             raw[i..].windows(end.len()).position(|part| part == end).map_or(raw.len(), |at| i + at + end.len())
         };
         now += 32;
-        step += 1;
         let mut bytes = Vec::new();
         if skin.painter.core_size.is_some() && !skin.painter.core_ready {
             // The clock of a recording is faster than the threads that draw the reactor.
@@ -67,14 +70,18 @@ fn replay(args: &[&str]) {
         skin.feed(&raw[i..to], now, &mut bytes);
         send(&bytes);
         bytes.clear();
-        if step % 3 == 0 {
-            skin.repaint(now, &mut bytes);
+        // Time to finish what is still flowing in.
+        now += 600;
+        if skin.is_holding() {
+            skin.flush(now, &mut bytes);
+            now += 600;
         }
+        skin.repaint(now, &mut bytes);
         send(&bytes);
         i = to;
     }
     let mut bytes = Vec::new();
-    skin.flush(&mut bytes);
+    skin.flush(now, &mut bytes);
     skin.enabled = false;
     skin.repaint(now, &mut bytes);
     send(&bytes);

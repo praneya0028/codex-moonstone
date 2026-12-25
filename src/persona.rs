@@ -29,6 +29,7 @@ pub fn greeting(you: &str) -> String {
         parts.tm_hour
     };
     let part = match hour {
+        0..=4 => "Up late",
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
         _ => "Good evening",
@@ -82,7 +83,7 @@ pub fn first_sentence(text: &str) -> String {
 
 #[derive(Default)]
 pub struct Speaker {
-    on: bool,
+    pub on: bool,
     /// A conversation is going on, so it speaks whatever the setting says.
     pub live: bool,
     voice: String,

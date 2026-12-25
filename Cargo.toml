@@ -1,6 +1,6 @@
 [package]
 name = "moonstone"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "A calm, fast face for the Codex CLI. Codex itself runs unchanged underneath."
 license = "Apache-2.0"

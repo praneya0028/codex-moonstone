@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, SystemTime};
 
 use crate::color::{Color, Theme};
+use crate::deck::step_back;
 use crate::grid::*;
 use crate::keys::{self, Mouse};
 use crate::line::Line;
@@ -90,6 +91,8 @@ pub struct Pictures {
     pub hidden: Vec<u32>,
     /// Where one of ours was.
     pub left: Vec<Placed>,
+    /// A panel of ours lies here.
+    pub cover: Option<(usize, usize, usize, usize)>,
     /// Pixels of one cell, for the right proportions.
     pub cell: (f64, f64),
 }
@@ -374,22 +377,8 @@ impl Pictures {
         }
         let Grid { cols, rows, .. } = *canvas;
         let palette = &theme.palette;
-        let (back, front) = (theme.background.unwrap_or(Color::rgb(0x1c1e24)), theme.foreground.unwrap_or(Color::rgb(0xffffff)));
         // Everything behind steps back.
-        let far = ((now - open.since) as f64 / DIM_MS).clamp(0.0, 1.0) * 0.72;
-        for cell in &mut canvas.cells {
-            let ink = if cell.fg.is_none() {
-                front
-            } else if cell.fg.is_rgb() {
-                cell.fg
-            } else {
-                palette.soft
-            };
-            cell.fg = ink.mix(back, far);
-            if cell.bg.is_rgb() {
-                cell.bg = cell.bg.mix(back, far);
-            }
-        }
+        step_back(canvas, theme, ((now - open.since) as f64 / DIM_MS).clamp(0.0, 1.0) * 0.72);
         let Some(loaded) = &open.loaded else { return };
         if cols < 30 || rows < 10 {
             return;
@@ -477,8 +466,8 @@ impl Pictures {
         if std::mem::take(&mut self.clear) {
             out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={ID},q=2;\x1b\\").as_bytes());
         }
-        let Some((x, y, cols, rows)) = self.area() else { return };
-        let frame = (x.saturating_sub(2), y.saturating_sub(2), cols + 4, rows + 4);
+        let around = |(x, y, cols, rows): (usize, usize, usize, usize)| (x.saturating_sub(2), y.saturating_sub(2), cols + 4, rows + 4);
+        let Some(frame) = self.area().map(around).or(self.cover) else { return };
         for (id, placed) in &screen.placed {
             if placed.meets(frame) && !self.hidden.contains(id) {
                 out.extend_from_slice(format!("\x1b_Ga=d,d=i,i={id},q=2;\x1b\\").as_bytes());
@@ -491,7 +480,7 @@ impl Pictures {
     /// Puts the large picture on the terminal. `touched` means that cells below it were drawn again.
     pub fn place(&mut self, touched: bool, screen: &mut Screen, out: &mut Vec<u8>) {
         let mut again = std::mem::take(&mut screen.moved);
-        if self.open.is_none() {
+        if self.open.is_none() && self.cover.is_none() {
             again.append(&mut self.hidden);
         }
         // They come back to where Codex has them by now.

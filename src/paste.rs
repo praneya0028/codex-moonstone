@@ -14,6 +14,7 @@ pub const END: &[u8] = b"\x1b[201~";
 /// The key that makes Codex take a picture from the clipboard itself.
 pub const TAKE_PICTURE: &[u8] = b"\x16";
 const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+const VIDEOS: [&str; 7] = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "gif"];
 /// Codex cannot read these. The Mac can, so they are turned into a JPEG first.
 const FOREIGN: [&str; 4] = ["heic", "heif", "tif", "tiff"];
 
@@ -41,7 +42,7 @@ pub fn picture(input: &[u8]) -> Option<Paste> {
     if text.is_empty() {
         return Some(Paste { send: TAKE_PICTURE.into(), files: Vec::new() });
     }
-    let found = files(text).or_else(|| copied_file(text.trim()).map(|file| vec![file]))?;
+    let found = files(text, is_picture).or_else(|| copied_file(text.trim()).map(|file| vec![file]))?;
     let simple = found.len() == 1 && !text.trim().contains([' ', '\t', '\n', '\'', '\u{202f}']) && !is(&found[0], &FOREIGN);
     let files: Vec<PathBuf> = found.into_iter().map(|file| if is(&file, &FOREIGN) { converted(&file).unwrap_or(file) } else { file }).collect();
     let send = if simple { input.to_vec() } else { files.iter().flat_map(|file| [START, &quoted(file), END].concat()).collect() };
@@ -52,15 +53,25 @@ fn is(file: &Path, kinds: &[&str]) -> bool {
     file.extension().and_then(|kind| kind.to_str()).is_some_and(|kind| kinds.contains(&kind.to_lowercase().as_str()))
 }
 
+/// The video in a paste or a drop, however its path is written.
+pub fn video(input: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(input.strip_prefix(START)?.strip_suffix(END)?).ok()?;
+    files(text, is_video)?.into_iter().next()
+}
+
+pub fn is_video(file: &Path) -> bool {
+    file.to_str().is_some_and(|name| !name.contains(char::is_control)) && is(file, &VIDEOS) && file.is_absolute() && file.is_file()
+}
+
 /// The path goes to Codex and to the screen as it is. A name with control characters in it could type keys there, so it is refused.
 pub fn is_picture(file: &Path) -> bool {
     file.to_str().is_some_and(|name| !name.contains(char::is_control)) && (is(file, &PICTURES) || is(file, &FOREIGN)) && file.is_absolute() && file.is_file()
 }
 
 /// One path, one path on every line, or several paths next to each other the way a shell would read them.
-fn files(text: &str) -> Option<Vec<PathBuf>> {
+fn files(text: &str, is_wanted: fn(&Path) -> bool) -> Option<Vec<PathBuf>> {
     let all = |parts: Vec<String>| {
-        let files: Vec<PathBuf> = parts.iter().filter_map(|part| spellings(part).into_iter().find(|file| is_picture(file))).collect();
+        let files: Vec<PathBuf> = parts.iter().filter_map(|part| spellings(part).into_iter().find(|file| is_wanted(file))).collect();
         (!files.is_empty() && files.len() == parts.len()).then_some(files)
     };
     let text = text.trim();

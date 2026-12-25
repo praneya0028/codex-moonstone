@@ -125,7 +125,8 @@ const steady = text => text.replaceAll(/look-\w+\/\w\//g, 'look/').replaceAll(/�
 function words({ rows }) {
   const out = []
   const skip = {}
-  rows.forEach((row, y) => row.split('│').forEach((part, side) => {
+  // The thin line in the empty first column is ours.
+  rows.map(row => row.replace(/^│/, ' ').replaceAll('││', '│ ')).forEach((row, y) => row.split('│').forEach((part, side) => {
     if ((skip[side] ?? -1) >= y) return
     const header = />_ OpenAI Codex/.test(part) ? 1 : /Moonstone \d/.test(part) ? 2 : 0
     if (header) skip[side] = y + header

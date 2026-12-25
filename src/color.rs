@@ -233,6 +233,12 @@ impl Theme {
         }
     }
 
+    /// Another theme for the same terminal.
+    pub fn restyle(&mut self, name: &str) {
+        self.accents = THEMES.iter().find(|theme| theme.name == name).and_then(|theme| theme.accents.as_ref());
+        self.set(self.background, self.foreground);
+    }
+
     fn edge(&self) -> Color {
         c(if self.light { 0x000000 } else { 0xffffff })
     }

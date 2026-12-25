@@ -13,23 +13,39 @@ use crate::persona::first_name;
 
 pub struct Switch {
     pub name: &'static str,
+    /// The same in the deck, where there is less room.
+    pub title: &'static str,
+    pub short: &'static str,
     pub about: &'static str,
     normal: bool,
 }
 
 pub const SWITCHES: [Switch; 8] = [
-    Switch { name: "voice", about: "hold space to talk", normal: true },
-    Switch { name: "motion", about: "animations, fades and the light that follows your typing", normal: true },
-    Switch { name: "hud", about: "the reactor on an empty screen and the live wave while Codex works", normal: true },
-    Switch { name: "sound", about: "a soft sound when Codex is done or needs you while you are in another window", normal: false },
-    Switch { name: "speak", about: "your assistant greets you, says when it is done and reads the first sentence of the answer", normal: false },
-    Switch { name: "wait_for_me", about: "questions wait for your answer, Codex does not go on without it", normal: false },
-    Switch { name: "ask_twice", about: "Esc and Ctrl+C ask once more before they stop or quit Codex", normal: false },
-    Switch { name: "zen", about: "hide the status bar and the key hints", normal: false },
+    Switch { name: "voice", title: "Voice", short: "hold space, /talk", about: "hold space to talk", normal: true },
+    Switch { name: "motion", title: "Motion", short: "everything that moves", about: "animations, fades and the light that follows your typing", normal: true },
+    Switch { name: "hud", title: "Reactor", short: "and the live wave", about: "the reactor on an empty screen and the live wave while Codex works", normal: true },
+    Switch {
+        name: "sound",
+        title: "Sounds",
+        short: "when you are elsewhere",
+        about: "a soft sound when Codex is done or needs you while you are in another window",
+        normal: false,
+    },
+    Switch {
+        name: "speak",
+        title: "Speech",
+        short: "greets, asks and reports",
+        about: "your assistant greets you, says when it is done and reads the first sentence of the answer",
+        normal: false,
+    },
+    Switch { name: "wait_for_me", title: "Wait for me", short: "questions never run out", about: "questions wait for your answer, Codex does not go on without it", normal: false },
+    Switch { name: "ask_twice", title: "Ask twice", short: "before Esc or Ctrl+C ends it", about: "Esc and Ctrl+C ask once more before they stop or quit Codex", normal: false },
+    Switch { name: "zen", title: "Zen", short: "no bars and no hints", about: "hide the status bar and the key hints", normal: false },
 ];
 
 pub const LONGEST_NAME: usize = 24;
 
+#[derive(Clone)]
 pub struct Config {
     pub theme: String,
     pub avatar: String,
@@ -95,6 +111,18 @@ impl Config {
 
     pub fn is_on(&self, name: &str) -> bool {
         SWITCHES.iter().position(|switch| switch.name == name).is_some_and(|i| self.on[i])
+    }
+
+    /// Which switches are on, in their order.
+    pub fn switches(&self) -> Vec<bool> {
+        self.on.to_vec()
+    }
+
+    /// Turns a switch around and tells what it is now.
+    pub fn flip(&mut self, name: &str) -> bool {
+        let Some(i) = SWITCHES.iter().position(|switch| switch.name == name) else { return false };
+        self.on[i] = !self.on[i];
+        self.on[i]
     }
 }
 

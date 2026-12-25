@@ -7,7 +7,7 @@
 An assistant with a face and a voice, pictures you can open, a live view of what is happening.<br>
 Underneath it is the real Codex, unchanged.
 
-[![Moonstone in 48 seconds](docs/moonstone.gif)](docs/moonstone.mp4)
+[![Moonstone in 63 seconds](docs/moonstone.gif)](docs/moonstone.mp4)
 
 [Watch the video with sound](docs/moonstone.mp4)
 
@@ -34,6 +34,20 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 
 ## What it can do
 
+### One key for everything
+
+![The deck](docs/deck.png)
+
+Press `Ctrl+K` in an empty box, or click on Rock. The deck opens over your chat with everything you can do, in plain words. Type two letters and press enter.
+
+- **A side chat** next to your chat, and back again with the same two keys. Rock goes where you are
+- Talk, plan, agents, earlier chats, changes, review, model
+- **Themes, companions and all switches**, live. You see each one while you go through the list, and Esc takes it back
+
+It uses Codex's own commands, so everything behaves as you know it. The command stands on the right, for next time. When Codex has a question for you, the deck closes at once.
+
+![A side chat next to the first one](docs/side.png)
+
 ### An assistant that is alive
 
 ![The reactor on an empty chat](docs/start.png)
@@ -50,7 +64,9 @@ moonstone set name Luna
 
 ![Codex at work](docs/working.png)
 
-A live wave rises when text really arrives. New words glow for a moment and settle into the text. When the work is done, nothing jumps: the busy line becomes the finished line in the same place, and every step stays where it was.
+A fine line of light ties your message, every step and the answer together. While Codex works, energy runs down along it. A live wave rises when text really arrives, and moves with your voice when you speak.
+
+Words flow in behind a point of light and settle. When the work is done, nothing jumps: the busy line becomes the finished line in the same place, and every step stays where it was. Codex sometimes draws half a frame without the last paragraph, for a hundredth of a second. You do not see that flicker here.
 
 ### A live conversation
 
@@ -90,6 +106,14 @@ Hold space and speak (macOS 26). The words appear in gray while you talk and lan
 - **Phone photos** (HEIC) work and arrive the right way up
 - **Pictures you have already sent** open the same way
 
+### Video
+
+![A video in the terminal](docs/video.png)
+
+Type `/play` and drop a video, or take one from the folder you work in. It plays right there, with its sound. Space stops it, `←` `→` jump five seconds, a click on the line goes to that place, Esc closes it. Good for a screen recording of a bug or of what Codex has just built.
+
+It needs [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`) and a terminal with pictures.
+
 ### Clear decisions
 
 ![A question from Codex](docs/question.png)
@@ -100,7 +124,7 @@ When Codex asks for permission, the command stands on its own between two lines,
 
 ![Six companions](docs/companions.png)
 
-Six companions and five themes. When your system changes between light and dark, everything follows live.
+Six companions and five themes, in the deck or as a command. When your system changes between light and dark, everything follows live.
 
 ```sh
 moonstone avatars            # see them
@@ -159,6 +183,8 @@ Everything you know from Codex works the same: `moonstone resume`, `moonstone "f
 | --- | --- |
 | `moonstone` | Codex with this look. All of Codex's own arguments work |
 | `/talk`, typed in the box | starts a live conversation |
+| `/deck`, typed in the box | opens the deck, like `Ctrl+K` |
+| `/play`, typed in the box | plays a video |
 | `moonstone setup` | adds the status bar and stops the jump at the end of a turn, `--undo` removes both |
 | `moonstone settings` | shows every setting |
 | `moonstone set <name> <value>` | changes one |
@@ -170,14 +196,14 @@ Everything you know from Codex works the same: `moonstone resume`, `moonstone "f
 
 ## Settings
 
-They live in `~/.config/moonstone/config.toml`. A new tab uses the new value.
+Change them in the deck and they work at once. They live in `~/.config/moonstone/config.toml`. What you change with a command is used by the next tab.
 
 | Setting | At first | What it does |
 | --- | --- | --- |
 | `name` | `Rock` | what your assistant is called |
 | `you` | your first name | what it calls you |
 | `speaker` | `Daniel` | the system voice it speaks with |
-| `hud` | on | the reactor on an empty screen and the live wave |
+| `hud` | on | the reactor on an empty screen, the track and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
 | `voice` | on | hold space to talk, and `/talk` |
 | `speak` | off | your assistant talks to you |
@@ -194,6 +220,7 @@ All keys of Codex stay as they are. These are new:
 
 | Key | What it does |
 | --- | --- |
+| Ctrl+K, in an empty box | the deck. With text in the box it does what it does in Codex |
 | hold space | talk. Esc while you hold it throws the words away |
 | Esc twice | clears the box. Up brings the draft back. In Vim mode Esc is only Vim's |
 | space, while it reads an answer in a conversation | it stops and listens |
@@ -228,8 +255,8 @@ That is also why updates are safe. Moonstone contains no Codex code. If a new Co
 
 Three rules keep it honest:
 
-1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor and the wave use empty space only and go away when text comes. The small face takes the place of the dot in front of an answer.
-2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above and what you have switched on yourself.
+1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor, the track and the wave use empty space only and go away when text comes. The small face takes the place of the dot in front of an answer. New text needs up to half a second to settle, then it stands there exactly as Codex wrote it.
+2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above, what you do in a panel of Moonstone and what you have switched on yourself.
 3. **If anything goes wrong inside Moonstone, its look switches off** and Codex carries on.
 
 ## Is it safe?
@@ -240,6 +267,8 @@ Three rules keep it honest:
 - **Text on the screen cannot press keys.** Nothing that a model, a web page or a file prints makes Moonstone type, approve or open something. Only your keys, your clicks and your voice do.
 - **Your name** comes from the account on your computer and stays there.
 - **Speech** is turned into text by the engines of macOS on your Mac. Moonstone saves nothing of it.
+- **A key meant for the deck never answers a question.** When Codex asks something, the deck closes, and for the next 0.7 seconds no key reaches it. While Codex works, the deck only types a command. The Enter is yours.
+- **Videos** are read by your own ffmpeg. It gets one local file, no network, and no playlist that could name others.
 - **The microphone** is only open while you hold space, or in a conversation while the red dot shows. It closes while Codex works, while the voice speaks, when a question opens, after 45 seconds without a word and when you go to another window, if your terminal tells (tmux only does with `focus-events on`). In a conversation what it hears is sent when you pause, so others in the room can be heard too. What Codex may do without asking is still what you have allowed it.
 - **Photos** that Codex cannot read are converted into `~/.cache/moonstone/pictures`, a folder only you can open. The ones older than a week are deleted the next time one is converted.
 - **No shell is involved** when it starts a tool of the system. [Every release](.github/workflows/release.yml) is built on GitHub from this source and comes with a checksum.
@@ -252,10 +281,10 @@ Measured on a Mac with Codex 0.180.0 in a window of 211 by 63:
 
 | | Codex | Moonstone |
 | --- | --- | --- |
-| from the start until you can type | about 100 ms | about 100 ms |
-| from a key to its letter | 6.6 ms | 6.5 ms |
+| from the start until you can type | about 100 ms | about 105 ms |
+| from a key to its letter | 6.0 ms | 5.5 ms |
 
-It is one program of a little more than a megabyte and uses about 25 MB of memory. While nothing moves it does nothing at all. Typing takes the same time while Codex works. As long as you type the pictures hold still, so a letter never waits behind one.
+It is one program of 1.4 megabytes and uses about 25 MB of memory. While nothing moves it does nothing at all. Typing takes the same time while Codex works. As long as you type the pictures hold still, so a letter never waits behind one.
 
 ## Tests
 
@@ -335,7 +364,8 @@ One small Rust program without a framework. Every file does one thing:
 | `src/motion.rs` | everything that moves and when it stops |
 | `src/sprite.rs`, `src/stage.rs` | draws the pictures and puts them on the terminal |
 | `src/hud.rs`, `src/persona.rs` | the facts around the reactor, the greeting and the voice |
-| `src/pictures.rs`, `src/paste.rs` | attached pictures |
+| `src/deck.rs` | the panel behind `Ctrl+K` |
+| `src/pictures.rs`, `src/paste.rs`, `src/player.rs` | attached pictures and video |
 | `src/voice.rs`, `src/voice/live.rs`, `voice/moonstone-voice.swift` | talking, and the live conversation |
 | `src/recall.rs`, `src/keys.rs`, `src/answers.rs` | old prompts, keys, answers of the terminal |
 | `src/setup.rs`, `src/statusline.rs`, `src/config.rs` | the status bar and the settings |
