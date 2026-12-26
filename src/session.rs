@@ -111,7 +111,7 @@ impl Going {
     fn may_be(&self, kind: &Kind) -> bool {
         match kind {
             Kind::Command { .. } | Kind::Look { .. } => self.is_command(),
-            Kind::Tool { .. } | Kind::Other { .. } => !self.is_command() && self.name != PATCH && !self.is_silent(),
+            Kind::Tool { .. } | Kind::Other { .. } => !self.is_command() && self.name != PATCH,
             _ => false,
         }
     }
@@ -695,7 +695,7 @@ impl Session {
                 }
             }
             "custom_tool_call" => {
-                turn.going.extend(plans(text("input")).into_iter().map(|going| Going { call: call.into(), since: now, ..going }));
+                turn.going.extend(plans(text("input")).into_iter().filter(|going| !going.is_silent()).map(|going| Going { call: call.into(), since: now, ..going }));
             }
             "function_call" => {
                 let input: Value = serde_json::from_str(text("arguments")).unwrap_or_default();
@@ -706,7 +706,10 @@ impl Session {
                 }
                 let input = input.as_object().map_or(String::new(), named);
                 let what = format!("Calling {}", clean(text("name")).replace('_', " "));
-                turn.going.push(Going { call: call.into(), name: text("name").into(), input, what, since: now });
+                let going = Going { call: call.into(), name: text("name").into(), input, what, since: now };
+                if !going.is_silent() {
+                    turn.going.push(going);
+                }
             }
             name if name.ends_with("_call_output") => {
                 let output = entry["output"].as_str().map_or_else(|| texts(&entry["output"]), String::from);
@@ -716,7 +719,7 @@ impl Session {
                 let (over, going): (Vec<Going>, Vec<Going>) = std::mem::take(&mut turn.going).into_iter().partition(is_over);
                 turn.going = going;
                 // Not every tool leaves a step in the file. What is known about it then comes from the call itself.
-                for going in over.into_iter().filter(|going| !going.is_silent() && !going.is_command() && going.name != PATCH) {
+                for going in over.into_iter().filter(|going| !going.is_command() && going.name != PATCH) {
                     let output = lines(output.split_once("Output:\n").map_or(output.as_str(), |(_, rest)| rest));
                     let name = clean(going.what.trim_start_matches("Calling "));
                     self.add(Kind::Tool { name, input: clean(&going.input.replace('\n', " ")), output, is_bad }, None, now);
@@ -861,6 +864,7 @@ mod tests {
             r#"{"type":"custom_tool_call_output","call_id":"c2","output":"Script failed\nOutput:\nno such file"}"#,
             r#"{"type":"function_call","call_id":"c3","name":"wait","arguments":"{}"}"#,
             r#"{"type":"function_call_output","call_id":"c3","output":""}"#,
+            r#"{"type":"function_call","call_id":"c5","name":"request_user_input","arguments":"{}"}"#,
             r#"{"type":"function_call","call_id":"c4","name":"browser_tabs","arguments":"{\"action\":\"list\"}"}"#,
             r#"{"type":"function_call_output","call_id":"c4","output":"two"}"#,
         ];
