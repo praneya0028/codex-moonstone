@@ -119,6 +119,11 @@ async function drive({ home, work, port, log, group }, command, isOurs = false) 
     if (step.key) child.write(step.key.replace(/\x1b\[<(\d+);(\d+);/g, (_, button, x) => `\x1b[<${button};${+x + left()};`))
     if (step.wait) await sleep(step.wait)
     if (!step.snap) continue
+    // A command can start a turn. On a slow computer one of them is still at work when the other is done.
+    if (group.startsWith('commands') && /esc to interrupt/.test(screen().join('\n'))) {
+      for (const end = Date.now() + 5000; Date.now() < end && /esc to interrupt/.test(screen().join('\n'));) await sleep(25)
+      await sleep(700)
+    }
     for (const end = Date.now() + 500; Date.now() < end && Date.now() - last < 60;) await sleep(10)
     for (let i = 0; i < 200; i++) {
       await new Promise(done => term.write('', done))
