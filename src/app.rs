@@ -7,19 +7,19 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::answers::{Answers, SIGHT};
 use crate::avatar::Avatar;
+use crate::board;
 use crate::chats::{self, Go};
 use crate::config::{self, Config};
-use crate::deck::{Act, NO_WORLD, Page};
+use crate::deck::{Act, Page};
 use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
 use crate::sidebar;
-use crate::skin::{CHATS, Door, ELSEWHERE, MAP, NOTES, PANEL, PLAY, SUIT, Skin, TALK};
+use crate::skin::{CHATS, CHESS, Door, ELSEWHERE, MAP, NOTES, PANEL, PLAY, STEPS, SUIT, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
 use crate::voice::{Room, Voice};
-use crate::world::Kind;
-use crate::{keys, launch, map, notes, paste, player};
+use crate::{keys, launch, map, notes, paste, player, slash};
 
 /// The terminal answers at once, or not at all.
 const ANSWER_MS: i64 = 900;
@@ -128,8 +128,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.pictures.cell = cell_size(size);
     skin.painter.motion.still = !config.is_on("motion");
     skin.painter.zen = config.is_on("zen");
-    (skin.suit.is_on, skin.suit.still, skin.map.still) = (config.is_on("suit"), !config.is_on("motion"), !config.is_on("motion"));
-    skin.suit.wear(&config.world);
+    (skin.work.is_on, skin.map.still) = (config.is_on("steps"), !config.is_on("motion"));
     skin.painter.avatar = Some(Avatar::named(&config.avatar));
     skin.stage.name = Avatar::named(&config.avatar).name;
     skin.painter.pictures = look && stage::is_supported();
@@ -139,7 +138,6 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.has_voice = config.is_on("voice") && helper.is_some();
     (skin.name, skin.you) = (config.name.clone(), config.you.clone());
     (skin.deck.theme, skin.deck.avatar, skin.deck.on) = (config.theme.clone(), config.avatar.clone(), config.switches());
-    skin.deck.world = if skin.suit.is_on { config.world.clone() } else { String::new() };
     let mut app = App {
         child,
         raw,
@@ -410,6 +408,20 @@ impl App {
                 own = left;
                 key = &own;
             }
+            let clicked = keys::parts(key).into_iter().filter_map(keys::mouse).filter(keys::Mouse::is_left_down).find_map(|mouse| self.skin.slash.at(mouse.x, mouse.y));
+            if let Some(name) = clicked.filter(|_| self.skin.enabled && !self.skin.pictures.is_open()) {
+                return self.run_own(name, self.skin.slash.letters(), time);
+            }
+            if self.skin.board.is_on && self.skin.panel > 0 && !self.skin.pictures.is_open() {
+                let first = self.skin.screen.grid.cols - self.skin.panel;
+                for mouse in keys::parts(key).into_iter().filter_map(keys::mouse).filter(|mouse| mouse.is_left_down() && mouse.x >= first) {
+                    if let Some(level) = self.skin.board.click((mouse.x, mouse.y), time) {
+                        self.config.level = level;
+                        let _ = config::set("chess_level", &(level + 1).to_string());
+                    }
+                    self.repaint(time);
+                }
+            }
             // What happens on the right side is not for Codex.
             let cols = self.skin.screen.grid.cols - self.skin.panel;
             let all = [&self.tail[..], key].concat();
@@ -417,7 +429,15 @@ impl App {
             let left = self.skin.left;
             let is_mouse = left + self.skin.panel > 0 && !self.skin.pictures.is_open() && has(b"\x1b[<") && !has(paste::START);
             let inside = if is_mouse { keys::parts(key).into_iter().filter_map(|part| keys::within(part, left..cols)).flatten().collect() } else { key.to_vec() };
-            let (kept, is_new) = self.skin.pictures.handle(&inside, time);
+            let (kept, mut is_new) = self.skin.pictures.handle(&inside, time);
+            let is_ours = self.skin.enabled && self.skin.screen.alternate && !self.skin.screen.away && !self.skin.pictures.is_open() && !has(paste::START);
+            let kept = if is_ours {
+                let (kept, is_changed) = self.skin.work.handle(&kept, self.skin.composer.is_some() && !self.skin.painter.is_split);
+                is_new |= is_changed;
+                kept
+            } else {
+                kept
+            };
             // Codex counts from its own first column.
             (rest, changed) = if is_mouse { (keys::parts(&kept).into_iter().flat_map(|part| keys::from_column(part, left)).collect(), is_new) } else { (kept, is_new) };
             if changed {
@@ -453,30 +473,20 @@ impl App {
             self.recall.before(key, &self.skin, time, &mut self.input);
             return self.input.extend_from_slice(key);
         }
+        let act = if self.skin.enabled && self.skin.composer.is_some() { self.skin.slash.handle(key, self.skin.frames) } else { None };
+        match act {
+            Some(slash::Act::Moved) => return self.repaint(time),
+            Some(slash::Act::Complete(name)) => {
+                let rest = self.skin.slash.missing(name);
+                return self.input.extend_from_slice(rest.as_bytes());
+            }
+            Some(slash::Act::Run(name)) => return self.run_own(name, self.skin.slash.letters(), time),
+            None => {}
+        }
         if keys::is_enter(key)
             && let Some((command, letters)) = self.skin.own_command()
         {
-            self.input.extend(std::iter::repeat_n(0x7f, letters));
-            if command == TALK {
-                return self.talk(time);
-            }
-            if command == NOTES {
-                self.open_notes(time);
-                return self.repaint(time);
-            }
-            if command == MAP {
-                self.open_map(time);
-                return self.repaint(time);
-            }
-            if command == SUIT {
-                self.flip("suit", time);
-                return self.repaint(time);
-            }
-            if command == PANEL || command == CHATS {
-                return self.turn(if command == PANEL { Door::Panel } else { Door::Chats }, time);
-            }
-            self.open_deck(if command == PLAY { Page::Videos } else { Page::Main }, time);
-            return self.repaint(time);
+            return self.run_own(command, letters, time);
         }
         if keys::is_enter(key)
             && let Some(paths) = self.skin.asked_video()
@@ -503,6 +513,24 @@ impl App {
             // Codex did not act on it, and now something else is going on.
             self.suspend_until = 0;
         }
+    }
+
+    /// One of our commands. Its name goes from the box again.
+    fn run_own(&mut self, command: &str, letters: usize, time: i64) {
+        self.input.extend(std::iter::repeat_n(0x7f, letters));
+        match command {
+            TALK => self.talk(time),
+            NOTES => self.open_notes(time),
+            MAP => self.open_map(time),
+            STEPS => self.flip("steps", time),
+            CHESS => self.turn_board(time),
+            PANEL => self.turn(Door::Panel, time),
+            CHATS => self.turn(Door::Chats, time),
+            SUIT => self.voice.note("the suit is gone. /steps shows every step instead", time),
+            PLAY => self.open_deck(Page::Videos, time),
+            _ => self.open_deck(Page::Main, time),
+        }
+        self.repaint(time);
     }
 
     /// The deck opens with its key and with a click on your assistant. While it is open, all keys and clicks are for it.
@@ -660,20 +688,8 @@ impl App {
             Act::Try(name, value) => self.wear(name, value),
             Act::Keep(name, value) => {
                 self.wear(name, value);
-                if name == "world" {
-                    if value != NO_WORLD {
-                        self.config.world = value.into();
-                    }
-                    if self.config.is_on("suit") == (value == NO_WORLD) {
-                        self.flip("suit", time);
-                    }
-                    if value == NO_WORLD {
-                        return;
-                    }
-                }
                 match name {
                     "theme" => self.skin.deck.theme = value.into(),
-                    "world" => self.skin.deck.world = value.into(),
                     _ => self.skin.deck.avatar = value.into(),
                 }
                 let _ = config::set(name, &format!("\"{value}\""));
@@ -685,6 +701,7 @@ impl App {
             Act::Chats => self.turn(Door::Chats, time),
             Act::Map => self.open_map(time),
             Act::Notes => self.open_notes(time),
+            Act::Chess => self.turn_board(time),
             Act::Page(_) => {}
         }
     }
@@ -699,24 +716,34 @@ impl App {
     }
 
     fn wear(&mut self, name: &str, value: &str) {
-        match name {
-            "theme" => return self.skin.theme.restyle(value),
-            "world" => {
-                self.skin.suit.is_on = value != NO_WORLD;
-                if self.skin.suit.is_on {
-                    self.skin.suit.wear(value);
-                }
-                return;
-            }
-            _ => {}
+        if name == "theme" {
+            return self.skin.theme.restyle(value);
         }
         let avatar = Avatar::named(value);
         self.skin.painter.avatar = Some(avatar);
         self.skin.stage.cast(avatar.name);
     }
 
+    /// Opens or closes the chess board on the right side. It is only there when you ask for it.
+    fn turn_board(&mut self, time: i64) {
+        let size = pty::size();
+        if self.skin.board.is_on {
+            self.skin.board.close();
+        } else if board::width(size.ws_col as usize, size.ws_row as usize) == 0 {
+            let (cols, rows) = board::least();
+            return self.voice.note(&format!("chess needs a window of {cols} columns and {rows} rows"), time);
+        } else {
+            self.skin.board.level = self.config.level;
+            self.skin.board.open();
+        }
+        self.fit();
+    }
+
     /// Opens or closes a side. The next tab starts the way you leave it.
     fn turn(&mut self, door: Door, time: i64) {
+        if door == Door::Board || door == Door::Panel && self.skin.board.is_on {
+            return self.turn_board(time);
+        }
         let size = pty::size();
         let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
         let (name, other, is_shown, room) = match door {
@@ -815,7 +842,7 @@ impl App {
         let on = self.config.flip(name);
         let painter = &mut self.skin.painter;
         match name {
-            "motion" => (painter.motion.still, self.skin.suit.still, self.skin.map.still) = (!on, !on, !on),
+            "motion" => (painter.motion.still, self.skin.map.still) = (!on, !on),
             "hud" => painter.hud = on,
             "zen" => {
                 painter.zen = on;
@@ -828,10 +855,9 @@ impl App {
                 self.greeted = true;
                 self.speaker.say(&persona::ready(&self.skin.you, time));
             }
-            "suit" => {
-                self.skin.suit.is_on = on;
-                self.skin.suit.wear(&self.config.world);
-                self.skin.deck.world = if on { self.config.world.clone() } else { String::new() };
+            "steps" => {
+                self.skin.work.turn_around();
+                self.voice.note(if on { "every step in full. /steps goes back" } else { "Codex's own rows. /steps shows every step" }, time);
             }
             "wait_for_me" => self.wait_for_me = on,
             "ask_twice" => self.ask_twice = on,
@@ -888,7 +914,6 @@ impl App {
         let has_ended = std::mem::replace(&mut self.at_work, at_work) && !at_work;
         if has_ended {
             self.voice.answered();
-            self.skin.suit.wave(Kind::Done, (0.5, 0.5), time);
             // Without the activity in the title nobody knows whether this was the end or only the start of the answer.
             if self.voice.is_live() && !self.skin.screen.tells_running {
                 self.voice.leave(&mut self.skin);
@@ -1160,7 +1185,12 @@ impl App {
     /// Without our look, or outside its own screen, Codex has the whole window: in an editor it has opened, for example.
     fn sides(&self, size: libc::winsize) -> (usize, usize) {
         let is_there = self.skin.enabled && !self.skin.screen.away && (self.skin.screen.alternate || self.skin.frames == 0);
-        let (left, panel) = if is_there { sides(&self.config, size) } else { (0, 0) };
+        let (mut left, mut panel) = if is_there { sides(&self.config, size) } else { (0, 0) };
+        if is_there && self.skin.board.is_on {
+            let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
+            panel = board::width(cols, rows);
+            left = if left > 0 { chats::width(cols, rows, panel) } else { 0 };
+        }
         (if self.skin.is_strange { 0 } else { left }, panel)
     }
 

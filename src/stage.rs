@@ -10,8 +10,8 @@ use crate::screen::Placed;
 use crate::sprite::{self, CORE_BOOT, CORE_TURN, Pose};
 
 /// The numbers of our pictures in the terminal. Codex counts from 49408.
-pub const IDS: [u32; ACTORS] = [0x6d6f_6f01, 0x6d6f_6f02, 0x6d6f_6f03, 0x6d6f_6f04];
-pub const ACTORS: usize = 4;
+pub const IDS: [u32; ACTORS] = [0x6d6f_6f01, 0x6d6f_6f02, 0x6d6f_6f03, 0x6d6f_6f04, 0x6d6f_6f05];
+pub const ACTORS: usize = 5;
 /// Letters of all kept pictures together.
 const MOST_KEPT: usize = 24 << 20;
 /// Pixels the large reactor has in one row at most. More would only cost time.
@@ -33,6 +33,8 @@ pub enum Look {
     Badge(u8),
     /// The large one. First the pictures of its start, then those of its turn.
     Core(u8),
+    /// The chess board, by the number of its picture.
+    Board(u32),
 }
 
 /// What should be on the screen, and where: column, row, columns and rows.
@@ -49,6 +51,7 @@ impl Wish {
             Look::Face(_) => 1,
             Look::Pulse(..) => 2,
             Look::Core(_) => 3,
+            Look::Board(_) => 4,
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct Stage {
     made_for: Option<((f64, f64), [Color; 3])>,
     /// One for the middle of a new chat and one for the right side, the one in use first.
     cores: Vec<Core>,
+    /// The newest picture of the chess board.
+    pub board: Option<(u32, String)>,
 }
 
 /// The large reactor is drawn ahead of time by threads of its own, so no key ever waits for it.
@@ -241,7 +246,10 @@ impl Stage {
             }
             let (x, y, cols, rows) = wish.area;
             let name = self.name;
-            let data = if let Look::Core(i) = wish.look {
+            let data = if let Look::Board(_) = wish.look {
+                let Some((_, picture)) = &self.board else { continue };
+                picture
+            } else if let Look::Core(i) = wish.look {
                 // One that is not drawn yet is left out. The one before it stays.
                 let Some(picture) = self.cores.first().and_then(|core| core.ready.get(i as usize)?.as_ref()) else { continue };
                 picture
@@ -259,7 +267,7 @@ impl Stage {
                         Look::Face(pose) => sprite::face(name, theme, pose, size).png(1.0),
                         Look::Pulse(level, step) => sprite::pulse(theme, level as usize, step as usize, (cols, rows), size).png(1.0),
                         Look::Badge(step) => sprite::badge(theme, step as usize, size).png(1.0),
-                        Look::Core(_) => Vec::new(),
+                        Look::Core(_) | Look::Board(_) => Vec::new(),
                     });
                     self.kept_size += picture.len();
                     picture

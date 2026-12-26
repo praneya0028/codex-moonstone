@@ -22,10 +22,11 @@ const NAME: usize = 11;
 const EDGES: usize = 5;
 const MOST_CHANGES: usize = 6;
 const LATE_MS: i64 = 1000;
-const KEYS: [(&str, &str); 11] = [
+const KEYS: [(&str, &str); 12] = [
     ("Ctrl+K", "a menu with everything"),
-    ("/suit", "step inside this window"),
-    ("/map", "your project in 3D"),
+    ("/steps", "every step in full"),
+    ("/chess", "play while Codex works"),
+    ("/map", "your files as a graph"),
     ("/notes", "write and draw"),
     ("/chats", "your earlier chats"),
     ("/panel", "hide or show this side"),
@@ -251,7 +252,7 @@ impl Sidebar {
         if lines > 0 {
             section(systems, "SYSTEMS");
         }
-        let changes = self.changes();
+        let changes: Vec<&str> = scene.changes.map_or_else(|| self.changes(), |files| files.iter().map(String::as_str).collect());
         let shown_changes = changes.len().min(MOST_CHANGES).min(rows / 6);
         let changed = systems - if shown_changes > 0 && !is_new { shown_changes + 2 } else { 0 };
         let (mut steps_at, mut keys_at, mut changes_at) = (None, None, None);
@@ -263,7 +264,7 @@ impl Sidebar {
         if is_new && room > 0 {
             section(y, "SHORTCUTS");
             keys_at = Some((y + 1, room));
-        } else if room > 0 && (!self.steps.is_empty() || self.going.is_some()) {
+        } else if room > 0 && !scene.has_steps && (!self.steps.is_empty() || self.going.is_some()) {
             section(y, "STEPS");
             steps_at = Some((y + 1, room.min(self.steps.len() + usize::from(self.going.is_some()))));
         }
@@ -372,6 +373,10 @@ pub struct Scene<'a> {
     pub blocks: Option<&'static Avatar>,
     pub facts: &'a [(&'static str, Vec<Cell>)],
     pub gauges: &'a [Gauge],
+    /// The chat itself shows every step.
+    pub has_steps: bool,
+    /// The files that changed, when they are known for certain.
+    pub changes: Option<&'a [String]>,
 }
 
 #[cfg(test)]

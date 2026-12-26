@@ -40,6 +40,17 @@ pub fn is_arrow(input: &[u8], letter: u8) -> bool {
         })
 }
 
+/// Page Up or Page Down, pressed or held, in any of the ways terminals send it. Returns whether it is up.
+pub fn page(part: &[u8]) -> Option<bool> {
+    let (body, last) = csi(part)?;
+    let is_plain = |body: &[u8]| matches!(body, b"" | b";1" | b";1:1" | b";1:2");
+    match (body.split_first()?, last) {
+        ((b'5', rest), b'~') if is_plain(rest) => Some(true),
+        ((b'6', rest), b'~') if is_plain(rest) => Some(false),
+        _ => None,
+    }
+}
+
 /// One mouse report, `ESC [ < button ; column ; row M`, counted from zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mouse {
@@ -97,6 +108,11 @@ pub fn within(part: &[u8], columns: std::ops::Range<usize>) -> Option<Vec<u8>> {
 /// The same report for a program whose first column is this one.
 pub fn from_column(part: &[u8], left: usize) -> Vec<u8> {
     mouse(part).map_or_else(|| part.into(), |mouse| mouse.report(mouse.x.saturating_sub(left)))
+}
+
+/// The same report for a program that has this row somewhere else.
+pub fn at_row(part: &[u8], y: usize) -> Vec<u8> {
+    mouse(part).map_or_else(|| part.into(), |mouse| Mouse { y, ..mouse }.report(mouse.x))
 }
 
 /// Where the cursor is, `ESC [ 12 ; 40 R`, for a program whose first column is this one.
@@ -240,6 +256,7 @@ mod tests {
         for up in [&b"\x1b[A"[..], b"\x1bOA", b"\x1b[1;1:1A", b"\x1b[A\x1b[A", b"\x1b[A\x1b[1;1:3A"] {
             assert!(is_arrow(up, b'A'), "{up:?}");
         }
+        assert_eq!([&b"\x1b[5~"[..], b"\x1b[6;1:2~", b"\x1b[5;5~", b"\x1b[5;1:3~", b"\x1b[~", b"5"].map(page), [Some(true), Some(false), None, None, None, None]);
         for other in [&b"\x1b[1;5A"[..], b"\x1b[B", b"a", b"\x1b[Aa", b""] {
             assert!(!is_arrow(other, b'A'), "{other:?}");
         }

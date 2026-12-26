@@ -7,10 +7,10 @@ use std::{env, fs, io};
 use unicode_width::UnicodeWidthStr;
 
 use crate::avatar::AVATARS;
+use crate::chess::LEVELS;
 use crate::color::THEMES;
 use crate::launch::home;
 use crate::persona::first_name;
-use crate::world::PLACES;
 
 pub struct Switch {
     pub name: &'static str,
@@ -23,11 +23,11 @@ pub struct Switch {
 
 pub const SWITCHES: [Switch; 11] = [
     Switch {
-        name: "suit",
-        title: "Suit",
-        short: "a room around you",
-        about: "the whole window becomes a room with depth, seen through a visor. /suit puts it on and off",
-        normal: false,
+        name: "steps",
+        title: "Steps",
+        short: "every step in full",
+        about: "every command with its output and every change with its lines, right in the chat. /steps goes to Codex's short rows and back",
+        normal: true,
     },
     Switch { name: "voice", title: "Voice", short: "hold space, /talk", about: "hold space to talk", normal: true },
     Switch { name: "motion", title: "Motion", short: "everything that moves", about: "animations, fades and the light that follows your typing", normal: true },
@@ -71,12 +71,12 @@ pub const LONGEST_NAME: usize = 24;
 pub struct Config {
     pub theme: String,
     pub avatar: String,
-    /// The room you see in the suit.
-    pub world: String,
     /// What the assistant is called, what it calls you and the system voice it uses.
     pub name: String,
     pub you: String,
     pub speaker: String,
+    /// How well your opponent plays chess, from 0 on.
+    pub level: usize,
     on: [bool; SWITCHES.len()],
 }
 
@@ -100,20 +100,20 @@ impl Config {
         let mut config = Config {
             theme: THEMES[0].name.into(),
             avatar: AVATARS[0].name.into(),
-            world: PLACES[0].name.into(),
             name: "Rock".into(),
             you: first_name(),
             speaker: "Daniel".into(),
+            level: 2,
             on: SWITCHES.map(|switch| switch.normal),
         };
         for line in lines() {
             match entry(&line) {
                 Some(("theme", value)) => config.theme = value.into(),
                 Some(("avatar", value)) => config.avatar = value.into(),
-                Some(("world", value)) => config.world = value.into(),
                 Some(("name", value)) => config.name = value.into(),
                 Some(("you", value)) => config.you = value.into(),
                 Some(("speaker", value)) => config.speaker = value.into(),
+                Some(("chess_level", value)) => config.level = value.parse().unwrap_or(3usize).clamp(1, LEVELS.len()) - 1,
                 Some((name, value)) => {
                     // Its first name.
                     let name = if name == "cockpit" { "panel" } else { name };

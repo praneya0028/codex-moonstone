@@ -58,7 +58,7 @@ recap_2026_seen = true
   return { home, work: fs.realpathSync(work), log, port, group }
 }
 
-// With SUIT=castle there is a room behind the words. With PANEL=1 and CHATS=1 our window is wider, so Codex gets the same columns next to our sides.
+// With STEPS=1 every step is shown in full. With PANEL=1 and CHATS=1 our window is wider, so Codex gets the same columns next to our sides.
 const sides = (cols, rows) => {
   const right = process.env.PANEL && cols >= 150 && rows >= 28 ? 40 : 0
   return [process.env.CHATS && rows >= 16 && cols >= 136 + right ? 36 : 0, right]
@@ -74,7 +74,7 @@ async function drive({ home, work, port, log, group }, command, isOurs = false) 
   // Never the real microphone, editor or settings.
   Object.assign(env, { CODEX_HOME: home, XDG_CONFIG_HOME: home, MOCK_KEY: 'x', TERM: 'xterm-256color', COLORTERM: 'truecolor', MOONSTONE_AUDIO_FILE: '/dev/null', EDITOR: path.join(root, 'editor.sh'), VISUAL: path.join(root, 'editor.sh') })
   fs.mkdirSync(path.join(home, 'moonstone'), { recursive: true })
-  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `panel = ${Boolean(process.env.PANEL)}\nchats = ${Boolean(process.env.CHATS)}\nsuit = ${Boolean(process.env.SUIT)}\nworld = "${process.env.SUIT ?? 'workshop'}"\n`)
+  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `panel = ${Boolean(process.env.PANEL)}\nchats = ${Boolean(process.env.CHATS)}\nsteps = ${Boolean(process.env.STEPS)}\n`)
   if (process.env.PICTURES) Object.assign(env, { TERM_PROGRAM: 'Orca', ORCA_IMAGE_PROTOCOL: 'kitty' })
   let [cols, rows] = [110, 44]
   const all = () => isOurs ? around(cols, rows) : cols
@@ -196,6 +196,39 @@ function withoutFacts(plain, ours) {
   ]
 }
 
+// Our commands stand above the list that Codex opens for `/`. What is behind them is not compared.
+const OWN = /^[❯ ] \/(steps|chess|map|notes|talk|play|chats|panel|deck) {2,}\S/
+function withoutOwn(plain, ours) {
+  const is = y => OWN.test(ours?.rows[y] ?? '')
+  return [plain, ours].map(screen => screen && { ...screen, rows: screen.rows.map((row, y) => is(y) ? '' : row) })
+}
+
+// With steps in full, everything below the last one is the same, and so is every screen without steps.
+const STEP = /^[•◦] (Ran|Edited|Added|Deleted|Explored|Called|Viewed|Searched|Generated|Updated Plan|Running|Calling|Exploring|Searching|Exited)\b|^ {2,6}[▸▾⌕] |^ {2}└ .*\(\+\d+ -\d+\)/
+function belowSteps(plain, ours) {
+  const last = process.env.STEPS && ours ? plain.rows.findLastIndex(row => STEP.test(row)) : -1
+  if (last < 0) return [plain, ours]
+  let end = last + 1
+  while (end < plain.rows.length && plain.rows[end].trim() && !/^[•◦]/.test(plain.rows[end])) end++
+  const below = { ...plain, rows: plain.rows.slice(end) }
+  let from = ours.rows.length
+  while (from > 0 && words({ rows: ours.rows.slice(from) }).length < words(below).length) from--
+  shown.steps++
+  return [below, { ...ours, rows: ours.rows.slice(from) }]
+}
+const shown = { steps: 0 }
+
+// The newest step of Codex has to be on our screen too, with its command, its file or the name of its tool.
+function lostStep(plain, ours) {
+  const row = plain?.rows.findLast(row => STEP.test(row))
+  if (!process.env.STEPS || !ours || !row) return ''
+  const letters = text => text.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase()
+  const step = row.replace(/^[^\p{L}\p{N}]+/u, '').replace(/^\d+ tool calls? · /, '')
+  const name = /^(?:Ran|Running|Called|Calling|Viewed image|Exited \(status \d+\)|Edited|Added|Deleted) (?!\d+ files)([^({]+)/.exec(step)?.[1] ?? ''
+  const wanted = letters(name).slice(0, 12)
+  return wanted && !letters(ours.rows.join(' ')).includes(wanted) ? row.trim() : ''
+}
+
 async function check(group) {
   let [same, sent] = [0, 0]
   const wrong = []
@@ -204,8 +237,12 @@ async function check(group) {
   const [codex, ours] = await Promise.all(sides.map((side, i) => drive(side, Object.values(SIDES)[i], i === 1)))
   if (codex.ended !== ours.ended) fail(`${group}: only one of them ended`)
   for (const name of Object.keys(codex.screens)) {
-    const [screen, other] = withoutFacts(codex.screens[name], ours.screens[name])
+    // A click on a finished turn opens our steps, and otherwise those of Codex.
+    if (process.env.STEPS && name.startsWith('click')) continue
+    const [screen, other] = belowSteps(...withoutOwn(...withoutFacts(codex.screens[name], ours.screens[name])))
     const [a, b] = [words(screen), other ? words(other) : []]
+    const lost = lostStep(codex.screens[name], ours.screens[name])
+    if (lost) fail(`${group}, ${name}: this step is not shown: ${lost}`)
     if (group === 'scripts') {
       // Codex can leave pieces of old letters behind in these. Ours may be cleaner, but nothing may be missing.
       const lost = whole(screen).filter(line => !whole(other).includes(line))
@@ -248,6 +285,7 @@ await Promise.all([0, 1, 2].map(async () => {
     console.log(`${group}: done`)
   }
 }))
+if (process.env.STEPS) console.log(`\n${shown.steps} screens had steps in full`)
 if (added.size) console.log(`\nadded around the reactor:\n  ${[...added].join('\n  ')}`)
 console.log(`\n${total.same} screens and ${total.sent} requests are the same. ${total.wrong ? `${total.wrong} are not.` : 'Nothing differs.'}`)
 if (root.includes('/look-') && !process.env.KEEP) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 })

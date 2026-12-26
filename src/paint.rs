@@ -11,8 +11,10 @@ use crate::grid::*;
 use crate::line::{Line, duration};
 use crate::motion::Motion;
 use crate::sidebar::{How, Step};
+use crate::slash::Native;
 use crate::sprite::Pose;
 use crate::stage::{Look, Wish};
+use crate::work::Part;
 
 pub const INPUT_COLUMN: usize = 2;
 const MIN_PANE: usize = 20;
@@ -142,6 +144,13 @@ pub struct Painter {
     pub has_header: bool,
     /// The start of the last line of an answer that is still being written.
     pub tail: String,
+    /// Where every part of the chat you write in begins, and the row where its end is.
+    pub parts: Vec<(usize, Part)>,
+    pub end: usize,
+    /// The list that Codex has opened above the box.
+    pub menu: Option<Native>,
+    /// Rows above it that our own list takes.
+    pub taken: usize,
 }
 
 /// Everything one frame needs.
@@ -375,6 +384,9 @@ impl Painter {
         self.core_size = None;
         self.tail.clear();
         self.steps.clear();
+        self.parts.clear();
+        self.end = 0;
+        self.menu = None;
         self.has_header = false;
         self.in_core = false;
         self.question.clear();
@@ -423,10 +435,17 @@ impl Painter {
         }
         let menu = composer.and_then(|block| menu(frame, pane, block.start));
         let end = menu.unwrap_or(end);
-        let core = composer.filter(|_| self.messages.is_empty() && self.core_size.is_none()).and_then(|_| self.core_place(frame, pane, end));
+        let core = composer.filter(|_| self.messages.is_empty() && self.core_size.is_none()).and_then(|_| self.core_place(frame, pane, end.saturating_sub(self.taken)));
         self.core_size = self.core_size.or(core.map(|(_, _, cols, rows)| (cols, rows)));
         self.large_core = self.core_size.or(self.large_core);
         self.in_core |= (self.has_sidebar && !self.messages.is_empty()) || core.is_some() || (menu.is_some() && self.motion.is_in_core());
+        if pane.left == frame.left {
+            self.end = end;
+        }
+        if let (Some(top), Some(block)) = (menu, composer) {
+            let chosen = (top..block.start).find(|&y| frame.row(pane, y).at(0) == '›');
+            self.menu = chosen.map(|chosen| Native { top, chosen, name: frame.row(pane, chosen).from(INPUT_COLUMN).text().split(' ').next().unwrap_or_default().into() });
+        }
         let working = self.chat(frame, out, pane, end, composer.is_some());
         if let Some(place) = core {
             self.core(frame, out, pane, place, end);
@@ -513,15 +532,23 @@ impl Painter {
             }
             let i = frame.at(pane, 0, row);
             match line.at(0) {
-                _ if working.is_some_and(|(y, _)| y == row) => self.working(frame, out, pane, row, working.unwrap().1),
+                _ if working.is_some_and(|(y, _)| y == row) => {
+                    self.part(frame, pane, row, Part::Working);
+                    self.working(frame, out, pane, row, working.unwrap().1);
+                }
                 '•' | '◦' => {
                     let step = self.bullet(frame, out, pane, row);
+                    self.part(frame, pane, row, if step.is_some() { Part::Step } else { Part::Text });
                     if let Some((how, change)) = step.filter(|_| pane.left == frame.left && row > newest) {
                         self.steps.push(Step { how, words: words(frame, out, pane, row, INPUT_COLUMN), change });
                     }
                 }
-                '$' if !first.fg.is_none() => out.cells[i].fg = palette.shell,
+                '$' if !first.fg.is_none() => {
+                    self.part(frame, pane, row, Part::Other);
+                    out.cells[i].fg = palette.shell;
+                }
                 '✓' | '✗' => {
+                    self.part(frame, pane, row, Part::Other);
                     match first.fg {
                         GREEN => out.cells[i].fg = palette.good,
                         RED => out.cells[i].fg = palette.bad,
@@ -534,13 +561,17 @@ impl Painter {
                         out.cells[i + dot].set('·');
                     }
                 }
-                '■' => restyle(frame, out, pane, row, 0, pane.width, |cell, _| {
-                    if cell.fg == RED {
-                        cell.fg = palette.bad;
-                    }
-                }),
-                _ if self.finished(frame, out, pane, row) => {}
+                '■' => {
+                    self.part(frame, pane, row, Part::Other);
+                    restyle(frame, out, pane, row, 0, pane.width, |cell, _| {
+                        if cell.fg == RED {
+                            cell.fg = palette.bad;
+                        }
+                    });
+                }
+                _ if self.finished(frame, out, pane, row) => self.part(frame, pane, row, Part::Finished),
                 _ if let Some((how, from)) = self.group(frame, out, pane, row, working.is_some()) => {
+                    self.part(frame, pane, row, Part::Step);
                     if pane.left == frame.left && row > newest {
                         let mut words = words(frame, out, pane, row, from);
                         let verb = words.iter().position(|cell| cell.is(' ')).unwrap_or(words.len());
@@ -562,7 +593,8 @@ impl Painter {
                     }
                     self.prose(frame, out, pane, row);
                 }
-                _ => {}
+                ' ' => {}
+                _ => self.part(frame, pane, row, Part::Other),
             }
         }
         if live {
@@ -576,6 +608,12 @@ impl Painter {
         self.track(frame, out, pane, end, working.map(|(y, _)| y));
         self.face(frame, out, pane, working.map(|(y, _)| y));
         working.is_some()
+    }
+
+    fn part(&mut self, frame: &Frame, pane: Pane, y: usize, part: Part) {
+        if pane.left == frame.left {
+            self.parts.push((y, part));
+        }
     }
 
     fn fade_in(&mut self, frame: &Frame, out: &mut Grid, pane: Pane, end: usize) {

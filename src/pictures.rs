@@ -243,6 +243,11 @@ impl Pictures {
         }
     }
 
+    /// The chat stands in other rows than Codex has it.
+    pub fn move_marks(&mut self, row_of: impl Fn(usize) -> Option<usize>) {
+        self.marks.retain_mut(|mark| row_of(mark.1).map(|y| mark.1 = y).is_some());
+    }
+
     fn flip(&mut self, by: isize, now: i64) {
         let Some(open) = &self.open else { return };
         let count = open.files.len() as isize;

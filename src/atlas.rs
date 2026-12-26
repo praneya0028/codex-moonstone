@@ -14,6 +14,8 @@ const LONGEST: Duration = Duration::from_secs(6);
 const GROUPS: usize = 18;
 const MOST_GROUPS: usize = 26;
 pub const DATABASE: &str = "database";
+/// Folders with only a few files share one group.
+pub const REST: &str = "everything else";
 /// In a project as small as this every file has a place of its own.
 const SMALL: usize = 60;
 
@@ -233,7 +235,7 @@ fn groups(files: &[String]) -> (Vec<String>, Vec<usize>) {
     parts.sort_by_key(|(_, inside)| std::cmp::Reverse(inside.len()));
     if parts.len() > MOST_GROUPS {
         let rest: Vec<usize> = parts.split_off(MOST_GROUPS - 1).into_iter().flat_map(|part| part.1).collect();
-        parts.push(("everything else".into(), rest));
+        parts.push((REST.into(), rest));
     }
     let mut group_of = vec![0; files.len()];
     for (i, (_, inside)) in parts.iter().enumerate() {

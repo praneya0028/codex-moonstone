@@ -1,31 +1,34 @@
-//! `/map`: the project as a galaxy. Every folder is a cluster of stars, every file is a star, and light runs along the lines from those who
-//! need something to what they need. You turn it with the mouse or the arrows, and a click takes you inside.
+//! `/map`: the project as a graph. Every file is a dot, larger when many others need it, and a line ties it to every file it needs. Each
+//! folder has a color. Point at a file and only its neighbors stay lit. Nothing moves unless you do something.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use crate::atlas::{self, Atlas, DATABASE};
-use crate::color::{Color, Theme};
+use crate::atlas::{self, Atlas, DATABASE, REST};
+use crate::color::Theme;
+use crate::glass::{self, Area, CHANGED, CHOSEN, Drawing, FOLDERS};
 use crate::grid::*;
 use crate::keys;
 use crate::screen::Screen;
-use crate::suit::FRAME_MS;
-use crate::world::{Area, Drawing, Point, chance, ease, part};
 
 /// A smaller window has no room for it.
 pub const LEAST: (usize, usize) = (70, 20);
-const LENS: f32 = 0.95;
-/// Columns for the words on the left.
-const WORDS: usize = 38;
+/// Columns for the words on the left, and where they start.
+const WORDS: usize = 36;
 const LEFT: usize = 3;
-const START_MS: i64 = 1900;
-/// It turns by itself until you leave it alone for this long.
-const TURNS_MS: i64 = 25_000;
-const FAR: f32 = 2.9;
-const MOST_DRAWN: usize = 260;
+const OPENS_MS: i64 = 700;
+/// Files with a dot at most. In a larger project these are the ones with the most lines to others.
+const MOST_DOTS: usize = 1400;
+const ROUNDS: usize = 240;
+/// How much wider than tall the whole graph is.
+const WIDE: f32 = 1.75;
+const ZOOM: std::ops::RangeInclusive<f32> = 0.7..=14.0;
 const LONGEST: usize = 40;
+/// Rows from the middle of the graph to its edge in a usual window.
+const ROWS: f32 = 19.0;
 
-/// Where the button went down, where the hand is now, and whether it moved.
+type Point = (f32, f32);
 type Drag = ((usize, usize), (usize, usize), bool);
 
 /// What you want after looking around.
@@ -35,37 +38,55 @@ pub enum Wish {
     Ask(String),
 }
 
-struct Sky {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pick {
+    File(usize),
+    Folder(usize),
+}
+
+struct Folder {
+    name: String,
+    /// The most needed first.
+    files: Vec<usize>,
+    color: u8,
+}
+
+struct Graph {
     atlas: Atlas,
-    /// Where every group stands and how far its stars reach.
-    places: Vec<(Point, f32)>,
-    /// Where every star is, seen from the middle of its group.
-    stars: Vec<Point>,
+    folders: Vec<Folder>,
+    /// The folder of every file.
+    home: Vec<usize>,
+    /// What stands below its dot. Files with the same name have their folder with them.
+    names: Vec<String>,
+    /// Who needs whom, both ways.
+    needs: Vec<Vec<usize>>,
+    needed_by: Vec<Vec<usize>>,
+    /// Where every file stands, or nothing when there are too many.
+    places: Vec<Option<Point>>,
 }
 
 struct Open {
     since: i64,
-    coming: Option<Receiver<Result<Atlas, &'static str>>>,
-    sky: Option<Sky>,
+    coming: Option<Receiver<Result<Graph, &'static str>>>,
+    graph: Option<Graph>,
     trouble: Option<&'static str>,
-    /// How it is turned now, and how it wants to be: around, up and how near.
-    turn: (f32, f32, f32),
+    /// What is in the middle and how near it is, now and in a moment.
+    view: (f32, f32, f32),
     wanted: (f32, f32, f32),
-    /// What is in the middle.
-    eye: Point,
     at: i64,
-    clock: f32,
-    touched_at: i64,
-    focus: Option<usize>,
-    hover: Option<usize>,
+    chosen: Option<Pick>,
+    hover: Option<Pick>,
     words: String,
-    /// The button is down.
+    /// Where the button went down, where the hand is now, and whether it moved.
     drag: Option<Drag>,
-    /// Groups on the screen: column, row, how far they reach and who they are.
+    /// Dots on the screen: column, row, radius in rows and whose they are. And words that can be clicked.
     seen: Vec<(f32, f32, f32, usize)>,
-    names: Vec<(Area, usize)>,
+    names: Vec<(Area, Pick)>,
     size: (usize, usize),
+    shape: f32,
+    changed: usize,
     is_stale: bool,
+    is_at_rest: bool,
 }
 
 #[derive(Default)]
@@ -74,87 +95,141 @@ pub struct Map {
     pub still: bool,
 }
 
-impl Sky {
-    fn new(atlas: Atlas) -> Sky {
-        let count = atlas.groups.len();
-        let tau = std::f32::consts::TAU;
-        // Evenly on a ball first. Then those who need each other come closer, and everybody else keeps away.
-        let mut at: Vec<Point> = (0..count)
-            .map(|i| {
-                let y = 1.0 - (i as f32 + 0.5) / count as f32 * 2.0;
-                let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
-                let r = (1.0 - y * y).sqrt();
-                (cos * r, y, sin * r)
-            })
-            .collect();
-        let size: Vec<f32> = atlas
-            .groups
-            .iter()
-            .map(|group| match atlas.is_small && group.name != DATABASE {
-                // One file, larger when many need it.
-                true => 0.035 + 0.022 * (1.0 + atlas.nodes[group.nodes[0]].used as f32).ln(),
-                false => (0.068 * (group.nodes.len() as f32).cbrt() + 0.05).min(0.62),
-            })
-            .collect();
-        let air = if atlas.is_small { 0.36 } else { 0.3 };
-        for round in 0..260 {
-            let heat = 0.05 * (1.0 - round as f32 / 260.0);
-            let mut push = vec![(0.0f32, 0.0f32, 0.0f32); count];
-            for a in 0..count {
-                for b in a + 1..count {
-                    let (dx, dy, dz) = (at[a].0 - at[b].0, at[a].1 - at[b].1, at[a].2 - at[b].2);
-                    let far = (dx * dx + dy * dy + dz * dz).sqrt().max(0.01);
-                    let force = (air + size[a] + size[b]).powi(2) / far.powi(2);
-                    for (at, sign) in [(a, 1.0), (b, -1.0)] {
-                        push[at].0 += dx / far * force * sign;
-                        push[at].1 += dy / far * force * sign;
-                        push[at].2 += dz / far * force * sign;
-                    }
-                }
-                for &(b, threads) in &atlas.groups[a].uses {
-                    let (dx, dy, dz) = (at[b].0 - at[a].0, at[b].1 - at[a].1, at[b].2 - at[a].2);
-                    // Who knows everybody pulls nobody very hard, so the middle stays open.
-                    let known = (atlas.groups[a].uses.len() + atlas.groups[a].used_by.len()).min(atlas.groups[b].uses.len() + atlas.groups[b].used_by.len());
-                    let force = 0.22 * (1.0 + threads as f32).ln().min(4.0) / (1.0 + known as f32 / 4.0);
-                    for (at, sign) in [(a, 1.0), (b, -1.0)] {
-                        push[at].0 += dx * force * sign;
-                        push[at].1 += dy * force * sign;
-                        push[at].2 += dz * force * sign;
-                    }
-                }
+/// Rows from the middle of a dot to its edge. The more lines it has, the larger it is.
+fn radius(lines: usize) -> f32 {
+    (0.13 + 0.085 * (lines as f32).sqrt()).min(0.85)
+}
+
+/// Those who need each other come close, everybody else keeps away, and nobody drifts off.
+fn arrange(count: usize, links: &[(usize, usize)], home: &[usize]) -> Vec<Point> {
+    let mut at: Vec<Point> = (0..count)
+        .map(|i| {
+            let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
+            let far = ((i as f32 + 0.5) / count as f32).sqrt();
+            (cos * far * WIDE, sin * far)
+        })
+        .collect();
+    let mut degree = vec![0.0f32; count];
+    for &(a, b) in links {
+        degree[a] += 1.0;
+        degree[b] += 1.0;
+    }
+    let folders = home.iter().max().map_or(0, |last| last + 1);
+    let near = 1.3 / (count as f32).sqrt();
+    for round in 0..ROUNDS {
+        let heat = 0.09 * (1.0 - round as f32 / ROUNDS as f32) + 0.002;
+        let mut push = vec![(0.0f32, 0.0f32); count];
+        for a in 0..count {
+            let (mut x, mut y) = (0.0, 0.0);
+            for b in a + 1..count {
+                let (dx, dy) = (at[a].0 - at[b].0, at[a].1 - at[b].1);
+                let far = dx * dx + dy * dy + 1e-5;
+                let force = near * near / far;
+                (x, y) = (x + dx * force, y + dy * force);
+                push[b].0 -= dx * force;
+                push[b].1 -= dy * force;
             }
-            for (at, push) in at.iter_mut().zip(push) {
-                let long = (push.0.powi(2) + push.1.powi(2) + push.2.powi(2)).sqrt().max(1e-6);
-                let step = heat.min(long * heat) / long;
-                *at = ((at.0 + push.0 * step) * 0.998, (at.1 + push.1 * step) * 0.998, (at.2 + push.2 * step) * 0.998);
+            push[a].0 += x;
+            push[a].1 += y;
+        }
+        for &(a, b) in links {
+            let (dx, dy) = (at[b].0 - at[a].0, at[b].1 - at[a].1);
+            // Whoever everybody needs pulls nobody very hard, so the middle stays open.
+            let force = 0.36 / degree[a].min(degree[b]).max(1.0).sqrt();
+            push[a].0 += dx * force;
+            push[a].1 += dy * force;
+            push[b].0 -= dx * force;
+            push[b].1 -= dy * force;
+        }
+        let mut middles = vec![(0.0f32, 0.0f32, 0.0f32); folders];
+        for (i, folder) in home.iter().enumerate() {
+            let middle = &mut middles[*folder];
+            *middle = (middle.0 + at[i].0, middle.1 + at[i].1, middle.2 + 1.0);
+        }
+        for (i, place) in at.iter_mut().enumerate() {
+            let middle = middles[home[i]];
+            let (mut x, mut y) = push[i];
+            // A folder stays together, and all of them around the middle.
+            x += (middle.0 / middle.2 - place.0) * 0.16 - place.0 * 0.035;
+            y += (middle.1 / middle.2 - place.1) * 0.16 - place.1 * 0.035 * WIDE;
+            let long = (x * x + y * y).sqrt().max(1e-6);
+            let step = long.min(heat) / long;
+            *place = (place.0 + x * step, place.1 + y * step);
+        }
+    }
+    // The same size for every project. A single file far out does not make the rest small.
+    let middle = at.iter().fold((0.0, 0.0), |sum, at| (sum.0 + at.0 / count as f32, sum.1 + at.1 / count as f32));
+    let mut reach: Vec<f32> = at.iter().map(|at| ((at.0 - middle.0) / WIDE).abs().max((at.1 - middle.1).abs())).collect();
+    reach.sort_by(f32::total_cmp);
+    let far = reach[(count - 1) * 97 / 100].max(0.05) * (1.0 + 2.0 / count as f32);
+    let mut at: Vec<Point> = at.iter().map(|at| ((at.0 - middle.0) / far, (at.1 - middle.1) / far)).collect();
+    // No dot lies on another one.
+    let size: Vec<f32> = degree.iter().map(|lines| radius(*lines as usize) / ROWS + 0.008).collect();
+    for _ in 0..(80_000_000 / (count * count)).clamp(40, 600) {
+        for a in 0..count {
+            for b in a + 1..count {
+                let (dx, dy) = (at[b].0 - at[a].0, at[b].1 - at[a].1);
+                let (far, least) = ((dx * dx + dy * dy).sqrt(), size[a] + size[b]);
+                if far < least {
+                    let (x, y) = if far > 1e-4 { (dx / far, dy / far) } else { (1.0, 0.0) };
+                    let by = (least - far) / 2.0;
+                    at[a] = (at[a].0 - x * by, at[a].1 - y * by);
+                    at[b] = (at[b].0 + x * by, at[b].1 + y * by);
+                }
             }
         }
-        // The whole galaxy has the same size for every project, wider than tall.
-        let middle = at.iter().fold((0.0, 0.0, 0.0), |sum, at| (sum.0 + at.0 / count as f32, sum.1 + at.1 / count as f32, sum.2 + at.2 / count as f32));
-        let reach = at.iter().map(|at| ((at.0 - middle.0).powi(2) + (at.1 - middle.1).powi(2) + (at.2 - middle.2).powi(2)).sqrt()).fold(0.01, f32::max);
-        // A handful of stars stays close together.
-        let wide = if count > 1 { 1.45 / reach * (count as f32 / 12.0).clamp(0.3, 1.0) } else { 0.0 };
-        let places = at.iter().zip(&size).map(|(at, size)| (((at.0 - middle.0) * wide * 1.5, (at.1 - middle.1) * wide * 0.66, (at.2 - middle.2) * wide * 1.1), *size)).collect();
-        let mut stars = vec![(0.0, 0.0, 0.0); atlas.nodes.len()];
-        for (group, size) in atlas.groups.iter().zip(&size) {
-            let count = group.nodes.len();
-            for (i, &node) in group.nodes.iter().enumerate() {
-                stars[node] = if group.name == DATABASE {
-                    // A drum of tables.
-                    let angle = i as f32 / 8.0 * tau;
-                    let floor = (i / 8) as f32 - (count.div_ceil(8) as f32 - 1.0) / 2.0;
-                    (angle.cos() * size * 0.9, floor * 0.09, angle.sin() * size * 0.9)
-                } else {
-                    // The most needed one is in the middle.
-                    let far = if count == 1 { 0.0 } else { ((i as f32 + 0.4) / count as f32).cbrt() * size };
-                    let y = 1.0 - (i as f32 + 0.5) / count as f32 * 2.0;
-                    let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
-                    let r = (1.0 - y * y).sqrt();
-                    (cos * r * far, y * far, sin * r * far)
-                };
-            }
+    }
+    at
+}
+
+impl Graph {
+    fn new(atlas: Atlas) -> Graph {
+        let count = atlas.nodes.len();
+        let mut folders: Vec<Folder> = Vec::new();
+        let mut home = vec![0; count];
+        for (i, node) in atlas.nodes.iter().enumerate() {
+            let name = match () {
+                _ if node.is_table => DATABASE,
+                // Every file of a small project is a group of its own.
+                _ if atlas.is_small => node.name.rsplit_once('/').map_or(atlas.name.as_str(), |(folder, _)| folder),
+                _ => atlas.groups[node.group].name.as_str(),
+            };
+            let at = folders.iter().position(|folder| folder.name == name).unwrap_or_else(|| {
+                folders.push(Folder { name: name.into(), files: Vec::new(), color: 0 });
+                folders.len() - 1
+            });
+            folders[at].files.push(i);
         }
-        Sky { atlas, places, stars }
+        folders.sort_by_key(|folder| (folder.name == REST, std::cmp::Reverse(folder.files.len())));
+        for (i, folder) in folders.iter_mut().enumerate() {
+            folder.color = FOLDERS.clone().nth(i).unwrap_or(0);
+            folder.files.sort_by_key(|&file| std::cmp::Reverse(atlas.nodes[file].used));
+            folder.files.iter().for_each(|&file| home[file] = i);
+        }
+        let (mut needs, mut needed_by) = (vec![Vec::new(); count], vec![Vec::new(); count]);
+        for &(a, b) in atlas.links.iter().filter(|(a, b)| a != b) {
+            needs[a].push(b);
+            needed_by[b].push(a);
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|&file| std::cmp::Reverse(needs[file].len() + needed_by[file].len()));
+        order.truncate(MOST_DOTS);
+        let mut place = vec![usize::MAX; count];
+        order.iter().enumerate().for_each(|(i, &file)| place[file] = i);
+        let links: Vec<(usize, usize)> = atlas.links.iter().map(|&(a, b)| (place[a], place[b])).filter(|(a, b)| a != b && *a < usize::MAX && *b < usize::MAX).collect();
+        let homes: Vec<usize> = order.iter().map(|&file| home[file]).collect();
+        let at = arrange(order.len(), &links, &homes);
+        let mut places = vec![None; count];
+        order.iter().zip(at).for_each(|(&file, at)| places[file] = Some(at));
+        let short: Vec<String> = atlas.nodes.iter().map(|node| node.name.rsplit('/').next().unwrap_or_default().to_string()).collect();
+        let mut often: HashMap<&str, usize> = HashMap::new();
+        short.iter().for_each(|name| *often.entry(name).or_default() += 1);
+        let names = atlas.nodes.iter().zip(&short).map(|(node, name)| if often[name.as_str()] > 1 { tail(&node.name) } else { name.clone() }).collect();
+        Graph { atlas, folders, home, names, needs, needed_by, places }
+    }
+
+    fn lines(&self, file: usize) -> usize {
+        self.needs[file].len() + self.needed_by[file].len()
     }
 }
 
@@ -166,29 +241,29 @@ impl Map {
     pub fn show(&mut self, folder: PathBuf, now: i64) {
         let (send, coming) = channel();
         std::thread::spawn(move || {
-            let read = std::panic::catch_unwind(|| atlas::read(&folder));
+            let read = std::panic::catch_unwind(|| atlas::read(&folder).map(Graph::new));
             // Whoever closes the map does not wait for it.
             drop(send.send(read.unwrap_or(Err("This project cannot be read"))));
         });
         self.open = Some(Open {
             since: now,
             coming: Some(coming),
-            sky: None,
+            graph: None,
             trouble: None,
-            turn: (0.0, 0.0, 7.0),
-            wanted: (0.5, 0.28, FAR),
-            eye: (0.0, 0.0, 0.0),
+            view: (0.0, 0.0, 1.0),
+            wanted: (0.0, 0.0, 1.0),
             at: now,
-            clock: 0.0,
-            touched_at: now,
-            focus: None,
+            chosen: None,
             hover: None,
             words: String::new(),
             drag: None,
             seen: Vec::new(),
             names: Vec::new(),
             size: (0, 0),
+            shape: 2.0,
+            changed: 0,
             is_stale: true,
+            is_at_rest: false,
         });
     }
 
@@ -196,64 +271,66 @@ impl Map {
         self.open = None;
     }
 
-    pub fn is_moving(&self, now: i64) -> bool {
-        self.open.as_ref().is_some_and(|open| open.coming.is_some() || open.is_stale || !self.still && (now - open.touched_at < TURNS_MS || now - open.since < START_MS))
+    pub fn is_moving(&self, _now: i64) -> bool {
+        self.open.as_ref().is_some_and(|open| open.coming.is_some() || open.is_stale || !open.is_at_rest)
     }
 
     /// Takes every key while it is open.
-    pub fn handle(&mut self, input: &[u8], now: i64) -> Option<Wish> {
-        let mut wish = None;
+    pub fn handle(&mut self, input: &[u8], _now: i64) -> Option<Wish> {
         for part in keys::letters(input) {
-            let Some(open) = &mut self.open else { break };
+            let open = self.open.as_mut()?;
             if keys::is_interrupt(part) {
                 self.open = None;
-                break;
+                return None;
             }
             if keys::is_escape(part) {
                 // One step back, and out in the end.
                 if !open.words.is_empty() {
                     open.words.clear();
-                } else if open.focus.is_some() {
-                    open.look_at(None);
+                } else if open.chosen.is_some() {
+                    open.chosen = None;
+                } else if open.wanted != (0.0, 0.0, 1.0) {
+                    open.wanted = (0.0, 0.0, 1.0);
                 } else {
                     self.open = None;
-                    break;
+                    return None;
                 }
-                open.touch(now);
+                open.is_stale = true;
                 continue;
             }
             if let Some(mouse) = keys::mouse(part) {
-                open.mouse(mouse, now);
+                open.mouse(mouse);
                 continue;
             }
             if keys::is_enter(part) {
-                open.touch(now);
+                open.is_stale = true;
                 if let Some(found) = open.best() {
-                    open.look_at(Some(found));
+                    open.choose(Some(found));
+                    open.go_to(found);
                     open.words.clear();
-                } else if open.words.is_empty() {
-                    wish = open.question().map(Wish::Ask);
-                }
-                if wish.is_some() {
+                } else if open.words.is_empty()
+                    && let Some(question) = open.question()
+                {
                     self.open = None;
-                    break;
+                    return Some(Wish::Ask(question));
                 }
                 continue;
             }
             if keys::is_passive(part) {
                 continue;
             }
-            open.touch(now);
+            open.is_stale = true;
+            let step = 0.3 / open.wanted.2;
             match part {
                 b"\x7f" | b"\x1b[127u" => drop(open.words.pop()),
                 b"\t" => open.next(1),
                 b"\x1b[Z" => open.next(-1),
-                part if keys::is_arrow(part, b'C') => open.wanted.0 += 0.35,
-                part if keys::is_arrow(part, b'D') => open.wanted.0 -= 0.35,
-                part if keys::is_arrow(part, b'A') => open.wanted.1 = (open.wanted.1 + 0.18).min(1.3),
-                part if keys::is_arrow(part, b'B') => open.wanted.1 = (open.wanted.1 - 0.18).max(-1.3),
-                b"+" | b"=" => open.near(0.85),
-                b"-" => open.near(1.18),
+                part if keys::is_arrow(part, b'C') => open.wanted.0 += step,
+                part if keys::is_arrow(part, b'D') => open.wanted.0 -= step,
+                part if keys::is_arrow(part, b'A') => open.wanted.1 -= step,
+                part if keys::is_arrow(part, b'B') => open.wanted.1 += step,
+                b"+" | b"=" => open.near(1.3, None),
+                b"-" => open.near(1.0 / 1.3, None),
                 part => {
                     if let Some(ch) = std::str::from_utf8(part).ok().and_then(|text| text.chars().next()).filter(|ch| !ch.is_control())
                         && open.words.chars().count() < LONGEST
@@ -263,12 +340,12 @@ impl Map {
                 }
             }
         }
-        wish
+        None
     }
 
-    /// Draws the words into the canvas, and returns the stars when it is time for a new picture of them. `changed` are the files that
+    /// Draws the words into the canvas, and returns the graph when it is time for a new picture of it. `changed` are the files that
     /// Codex has changed in this turn.
-    pub fn paint(&mut self, canvas: &mut Grid, screen: &mut Screen, theme: &Theme, shape: f32, changed: &[String], now: i64) -> Option<Drawing> {
+    pub fn paint(&mut self, canvas: &mut Grid, screen: &mut Screen, theme: &Theme, shape: f32, changed: &[String], (now, pace): (i64, i64)) -> Option<Drawing> {
         let still = self.still;
         let open = self.open.as_mut()?;
         let size = (canvas.cols, canvas.rows);
@@ -279,332 +356,277 @@ impl Map {
         canvas.cells.fill(Cell::default());
         if let Some(coming) = &open.coming {
             match coming.try_recv() {
-                Ok(Ok(atlas)) => (open.sky, open.coming, open.since, open.touched_at) = (Some(Sky::new(atlas)), None, now, now),
+                Ok(Ok(graph)) => (open.graph, open.coming, open.since, open.is_stale) = (Some(graph), None, now, true),
                 Ok(Err(trouble)) => (open.trouble, open.coming) = (Some(trouble), None),
                 Err(TryRecvError::Disconnected) => (open.trouble, open.coming) = (Some("This project cannot be read"), None),
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let is_new = open.size != size;
-        let is_due = is_new || open.is_stale || now - open.at >= FRAME_MS && (now - open.touched_at < TURNS_MS || now - open.since < START_MS);
+        let is_new = (open.size, open.shape, open.changed) != (size, shape, changed.len());
+        (open.size, open.shape, open.changed) = (size, shape, changed.len());
         let mut drawing = None;
-        if is_due {
+        if is_new || (open.is_stale || !open.is_at_rest) && now - open.at >= pace {
             let passed = (now - open.at).clamp(0, 120) as f32 / 1000.0;
-            (open.at, open.size, open.is_stale) = (now, size, false);
-            let haste = if still { 1.0 } else { 1.0 - (-passed * 4.5).exp() };
-            if !still {
-                open.clock += passed;
-                // It turns slowly while you only look.
-                if open.drag.is_none() && open.hover.is_none() && open.focus.is_none() {
-                    open.wanted.0 += passed * 0.09;
-                }
-            }
-            let near = |old: f32, new: f32| old + (new - old) * haste;
-            open.turn = (near(open.turn.0, open.wanted.0), near(open.turn.1, open.wanted.1), near(open.turn.2, open.wanted.2));
-            let goal = open.focus.zip(open.sky.as_ref()).map_or((0.0, 0.0, 0.0), |(group, sky)| sky.places[group].0);
-            open.eye = (near(open.eye.0, goal.0), near(open.eye.1, goal.1), near(open.eye.2, goal.2));
-            drawing = Some(open.draw(size, shape, changed, if still { 1.0 } else { part((now - open.since) as f32, 0.0, START_MS as f32) }));
+            let haste = if still { 1.0 } else { 1.0 - (-passed * 13.0).exp() };
+            let near = |old: f32, new: f32, least: f32| if (new - old).abs() < least { new } else { old + (new - old) * haste };
+            let least = 0.004 / open.view.2;
+            open.view = (near(open.view.0, open.wanted.0, least), near(open.view.1, open.wanted.1, least), near(open.view.2, open.wanted.2, open.wanted.2 * 0.004));
+            let start = if still { 1.0 } else { ((now - open.since) as f32 / OPENS_MS as f32).min(1.0) };
+            open.is_at_rest = !open.is_stale && open.view == open.wanted && (start >= 1.0 || open.graph.is_none());
+            (open.at, open.is_stale) = (now, false);
+            drawing = Some(open.draw(changed, 1.0 - (1.0 - start).powi(3)));
         }
-        open.write(canvas, screen, theme, shape, changed);
+        open.write(canvas, screen, theme, changed);
         drawing
     }
 }
 
 impl Open {
-    fn touch(&mut self, now: i64) {
-        (self.touched_at, self.is_stale) = (now, true);
+    /// Columns that belong to the graph start here.
+    fn unit(&self) -> (f32, f32, f32) {
+        let (cols, rows) = (self.size.0 as f32, self.size.1 as f32);
+        let first = (WORDS + LEFT + 1) as f32;
+        let unit = ((rows - 5.0) / 2.0).min((cols - first - 4.0) / 2.0 / (WIDE * self.shape));
+        ((first + cols) / 2.0, (rows - 2.0) / 2.0, unit)
     }
 
-    fn near(&mut self, by: f32) {
-        self.wanted.2 = (self.wanted.2 * by).clamp(0.75, 6.0);
+    /// Where a place of the graph is on the screen.
+    fn see(&self, (x, y): Point) -> Point {
+        let (cx, cy, unit) = self.unit();
+        (cx + (x - self.view.0) * unit * self.view.2 * self.shape, cy + (y - self.view.1) * unit * self.view.2)
     }
 
-    fn look_at(&mut self, group: Option<usize>) {
-        self.focus = group;
-        self.wanted.2 = match group.zip(self.sky.as_ref()) {
-            Some((group, sky)) => {
-                if sky.atlas.is_small {
-                    1.5
-                } else {
-                    0.85 + sky.places[group].1 * 3.0
-                }
-            }
-            None => FAR,
+    /// Nearer or further. What is under your hand stays there.
+    fn near(&mut self, by: f32, hand: Option<(usize, usize)>) {
+        let (cx, cy, unit) = self.unit();
+        let old = self.wanted.2;
+        self.wanted.2 = (old * by).clamp(*ZOOM.start(), *ZOOM.end());
+        if let Some((x, y)) = hand {
+            let gain = 1.0 / old - 1.0 / self.wanted.2;
+            self.wanted.0 += (x as f32 + 0.5 - cx) / (unit * self.shape) * gain;
+            self.wanted.1 += (y as f32 + 0.5 - cy) / unit * gain;
+        }
+        self.keep_near();
+    }
+
+    /// Nobody gets lost in the empty space around it.
+    fn keep_near(&mut self) {
+        self.wanted.0 = self.wanted.0.clamp(-WIDE, WIDE);
+        self.wanted.1 = self.wanted.1.clamp(-1.0, 1.0);
+    }
+
+    /// Goes where all of it is in sight: a file with its neighbors, or a folder.
+    fn go_to(&mut self, pick: Pick) {
+        let Some(graph) = &self.graph else { return };
+        let files = match pick {
+            Pick::File(file) => [&[file], &graph.needs[file][..], &graph.needed_by[file]].concat(),
+            Pick::Folder(at) => graph.folders[at].files.clone(),
         };
+        let at: Vec<Point> = files.into_iter().filter_map(|file| graph.places[file]).collect();
+        if at.is_empty() {
+            return;
+        }
+        let edge = |by: fn(f32, f32) -> f32| at.iter().copied().reduce(|a, b| (by(a.0, b.0), by(a.1, b.1))).unwrap_or_default();
+        let (low, high) = (edge(f32::min), edge(f32::max));
+        let zoom = (WIDE * 1.8 / (high.0 - low.0).max(0.01)).min(1.7 / (high.1 - low.1).max(0.01));
+        self.wanted = ((low.0 + high.0) / 2.0, (low.1 + high.1) / 2.0, zoom.clamp(1.0, 3.0));
+    }
+
+    fn choose(&mut self, pick: Option<Pick>) {
+        (self.chosen, self.hover) = (pick, None);
     }
 
     fn next(&mut self, by: isize) {
-        let Some(count) = self.sky.as_ref().map(|sky| sky.atlas.groups.len() as isize) else { return };
-        let at = self.focus.map_or(if by > 0 { -1 } else { count }, |at| at as isize);
-        self.look_at(Some((at + by).rem_euclid(count) as usize));
+        let Some(count) = self.graph.as_ref().map(|graph| graph.folders.len() as isize) else { return };
+        let at = if let Some(Pick::Folder(at)) = self.chosen {
+            at as isize
+        } else if by > 0 {
+            -1
+        } else {
+            count
+        };
+        let folder = Pick::Folder((at + by).rem_euclid(count) as usize);
+        self.choose(Some(folder));
+        self.go_to(folder);
     }
 
-    fn mouse(&mut self, mouse: keys::Mouse, now: i64) {
+    fn mouse(&mut self, mouse: keys::Mouse) {
         let at = (mouse.x, mouse.y);
         if let Some(up) = mouse.wheel() {
-            self.touch(now);
-            return self.near(if up { 0.88 } else { 1.14 });
+            self.is_stale = true;
+            return self.near(if up { 1.22 } else { 1.0 / 1.22 }, Some(at));
         }
         if mouse.is_left_down() {
             self.drag = Some((at, at, false));
         } else if mouse.is_left_up() {
             if let Some((_, _, false)) = self.drag.take() {
-                // A click on nothing goes back to the whole project.
-                let group = self.under(at);
-                self.look_at(group.filter(|group| self.focus != Some(*group)));
+                // A click on nothing shows the whole project again.
+                let pick = self.under(at);
+                self.choose(pick.filter(|pick| self.chosen != Some(*pick)));
+                self.is_stale = true;
             }
-        } else if let Some((from, last, has_moved)) = &mut self.drag {
-            self.wanted.0 += (at.0 as f32 - last.0 as f32) * 0.022;
-            self.wanted.1 = (self.wanted.1 + (at.1 as f32 - last.1 as f32) * 0.045).clamp(-1.3, 1.3);
-            *has_moved |= from.0.abs_diff(at.0) > 1 || from.1.abs_diff(at.1) > 0;
-            *last = at;
+        } else if let Some((from, last, has_moved)) = self.drag {
+            let (_, _, unit) = self.unit();
+            let has_moved = has_moved || from.0.abs_diff(at.0) > 1 || from.1.abs_diff(at.1) > 0;
+            if has_moved {
+                self.wanted.0 -= (at.0 as f32 - last.0 as f32) / (unit * self.wanted.2 * self.shape);
+                self.wanted.1 -= (at.1 as f32 - last.1 as f32) / (unit * self.wanted.2);
+                self.keep_near();
+                self.is_stale = true;
+            }
+            self.drag = Some((from, at, has_moved));
         }
-        self.hover = self.under(at);
-        self.touch(now);
+        let hover = self.under(at);
+        self.is_stale |= hover != self.hover;
+        self.hover = hover;
     }
 
-    /// The group at this place, by its name first.
-    fn under(&self, (x, y): (usize, usize)) -> Option<usize> {
+    /// What is at this place: a dot, a name or the nearest dot.
+    fn under(&self, (x, y): (usize, usize)) -> Option<Pick> {
         let is_in = |&(left, top, wide, tall): &Area| (left..left + wide).contains(&x) && (top..top + tall).contains(&y);
-        let far = |&&(cx, cy, r, _): &&(f32, f32, f32, usize)| ((x as f32 + 0.5 - cx).powi(2) + ((y as f32 + 0.5 - cy) * 2.0).powi(2)).sqrt() / r.max(2.0);
-        self.names.iter().find(|(area, _)| is_in(area)).map(|(_, group)| *group).or_else(|| {
-            let near = self.seen.iter().filter(|spot| far(spot) < 1.15).min_by(|a, b| far(a).total_cmp(&far(b)));
-            near.map(|spot| spot.3)
-        })
+        let far = |&&(cx, cy, r, _): &&(f32, f32, f32, usize)| (((x as f32 + 0.5 - cx) / self.shape).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - r;
+        let near = self.seen.iter().filter(|spot| far(spot) < 0.75 && x > WORDS + LEFT).min_by(|a, b| far(a).total_cmp(&far(b)));
+        let is_on = near.is_some_and(|spot| far(&spot) < -0.1);
+        let name = self.names.iter().find(|(area, _)| !is_on && is_in(area)).map(|name| name.1);
+        name.or(near.map(|spot| Pick::File(spot.3)))
     }
 
     fn fits(&self, name: &str) -> bool {
         !self.words.is_empty() && name.to_lowercase().contains(&self.words.to_lowercase())
     }
 
-    /// The group with the best star for what you typed.
-    fn best(&self) -> Option<usize> {
-        let sky = self.sky.as_ref().filter(|_| !self.words.is_empty())?;
+    /// What you typed: a file or a folder with exactly this name first, and then the file most others need.
+    fn best(&self) -> Option<Pick> {
+        let graph = self.graph.as_ref().filter(|_| !self.words.is_empty())?;
         let words = self.words.to_lowercase();
-        let by_name = sky.atlas.groups.iter().position(|group| group.name.to_lowercase().rsplit('/').next() == Some(&words));
-        by_name.or_else(|| sky.atlas.nodes.iter().filter(|node| self.fits(&node.name)).max_by_key(|node| node.used).map(|node| node.group))
+        let last = |name: &str| name.rsplit('/').next().unwrap_or_default().to_lowercase();
+        let is_it = |name: &str| last(name) == words || last(name).split('.').next() == Some(&words);
+        let nodes = &graph.atlas.nodes;
+        let folder = || (0..graph.folders.len()).filter(|&at| self.fits(&graph.folders[at].name)).min_by_key(|&at| !is_it(&graph.folders[at].name)).map(Pick::Folder);
+        let file = (0..nodes.len()).filter(|&file| self.fits(&nodes[file].name)).max_by_key(|&file| (is_it(&nodes[file].name), nodes[file].used));
+        match file {
+            Some(file) if is_it(&nodes[file].name) => Some(Pick::File(file)),
+            _ => folder().or(file.map(Pick::File)),
+        }
     }
 
     /// A good question about what you look at.
     fn question(&self) -> Option<String> {
-        let atlas = &self.sky.as_ref()?.atlas;
-        let Some(group) = self.focus.map(|group| &atlas.groups[group]) else {
-            let mut hubs: Vec<&atlas::Node> = atlas.nodes.iter().filter(|node| node.used > 0 && !node.is_table).collect();
-            hubs.sort_by_key(|node| std::cmp::Reverse(node.used));
-            let parts: Vec<&str> = atlas.groups.iter().take(6).map(|group| group.name.as_str()).collect();
-            let files: Vec<&str> = hubs.iter().take(5).map(|node| node.name.as_str()).collect();
-            let start = if files.is_empty() { String::new() } else { format!(". The files most others need are {}", files.join(", ")) };
-            return Some(format!("Explain how this project works: what its main parts do ({}), how data flows between them and where to start reading{start}", parts.join(", ")));
-        };
-        if group.name == DATABASE {
-            return Some("Explain the database of this project: what each table is for, how they belong together and who writes to them".into());
-        }
-        let others: Vec<&str> = group.uses.iter().take(3).map(|(other, _)| atlas.groups[*other].name.as_str()).collect();
-        let with = if others.is_empty() { String::new() } else { format!(" and how it works together with {}", others.join(", ")) };
-        let files: Vec<&str> = group.nodes.iter().take(4).map(|node| atlas.nodes[*node].name.as_str()).collect();
-        Some(format!("Explain what {} does, how it is built{with}. Its main files are {}", group.name, files.join(", ")))
+        let graph = self.graph.as_ref()?;
+        let nodes = &graph.atlas.nodes;
+        let names = |files: &[usize], most: usize| files.iter().take(most).map(|&file| nodes[file].name.as_str()).collect::<Vec<_>>().join(", ");
+        Some(match self.chosen {
+            None => {
+                let parts: Vec<&str> = graph.folders.iter().take(6).map(|folder| folder.name.as_str()).collect();
+                let hubs = self.hubs(5);
+                let start = if hubs.is_empty() { String::new() } else { format!(". The files most others need are {}", names(&hubs, 5)) };
+                format!("Explain how this project works: what its main parts do ({}), how data flows between them and where to start reading{start}", parts.join(", "))
+            }
+            Some(Pick::Folder(at)) if graph.folders[at].name == DATABASE => {
+                "Explain the database of this project: what each table is for, how they belong together and who writes to them".into()
+            }
+            Some(Pick::Folder(at)) => format!("Explain what {} does and how it is built. Its main files are {}", graph.folders[at].name, names(&graph.folders[at].files, 4)),
+            Some(Pick::File(file)) => {
+                let list = |start: &str, files: &[usize]| if files.is_empty() { String::new() } else { format!(". {start} {}", names(files, 4)) };
+                format!("Explain what {} does and how it works{}{}", nodes[file].name, list("It needs", &graph.needs[file]), list("It is needed by", &graph.needed_by[file]))
+            }
+        })
     }
 
-    /// Where a point is on the glass and how far away.
-    fn see(&self, (x, y, z): Point, half: f32) -> Option<(f32, f32, f32)> {
-        let (x, y, z) = (x - self.eye.0, y - self.eye.1, z - self.eye.2);
-        let ((sa, ca), (sb, cb)) = (self.turn.0.sin_cos(), self.turn.1.sin_cos());
-        let (x, z) = (x * ca - z * sa, x * sa + z * ca);
-        let (y, z) = (y * cb - z * sb, y * sb + z * cb);
-        let z = z + self.turn.2;
-        // The words on the left need room.
-        let aside = WORDS as f32 / self.size.0 as f32 * half;
-        (z > 0.12).then_some((x * LENS / z + aside, y * LENS / z, z))
+    /// The files most others need.
+    fn hubs(&self, most: usize) -> Vec<usize> {
+        let Some(graph) = &self.graph else { return Vec::new() };
+        let nodes = &graph.atlas.nodes;
+        let mut hubs: Vec<usize> = (0..nodes.len()).filter(|&file| nodes[file].used > 0 && !nodes[file].is_table).collect();
+        hubs.sort_by_key(|&file| std::cmp::Reverse(nodes[file].used));
+        hubs.truncate(most);
+        hubs
     }
 
-    /// Whether this group belongs to what you look at.
-    fn is_part(&self, group: usize) -> bool {
-        let Some(sky) = &self.sky else { return true };
-        let Some(chosen) = self.hover.or(self.focus) else { return true };
-        let linked = |list: &[(usize, u32)]| list.iter().any(|(other, _)| *other == group);
-        group == chosen || linked(&sky.atlas.groups[chosen].uses) || linked(&sky.atlas.groups[chosen].used_by)
+    /// Which files stay lit. All of them when you point at nothing.
+    fn lit(&self) -> Option<Vec<bool>> {
+        let graph = self.graph.as_ref()?;
+        let mut lit = vec![false; graph.places.len()];
+        match self.hover.or(self.chosen) {
+            _ if !self.words.is_empty() => {
+                graph.atlas.nodes.iter().enumerate().for_each(|(i, node)| lit[i] = self.fits(&node.name) || self.fits(&graph.folders[graph.home[i]].name))
+            }
+            Some(Pick::File(file)) => [file].iter().chain(&graph.needs[file]).chain(&graph.needed_by[file]).for_each(|&file| lit[file] = true),
+            Some(Pick::Folder(at)) => graph.folders[at].files.iter().for_each(|&file| lit[file] = true),
+            None => return None,
+        }
+        Some(lit)
     }
 
-    fn draw(&mut self, size: (usize, usize), shape: f32, changed: &[String], start: f32) -> Drawing {
-        let half = size.0 as f32 / (size.1 as f32 * shape) / 2.0;
-        let tau = std::f32::consts::TAU;
-        let clock = self.clock;
-        let mut on = Drawing::default();
-        // Dust far behind everything.
-        for i in 0..260u32 {
-            let far = 7.0;
-            let (sin, cos) = (chance(i + 7000) * tau).sin_cos();
-            let y = chance(i + 7100) * 2.0 - 1.0;
-            let r = (1.0 - y * y).sqrt();
-            if let Some((x, y, _)) = self.see((self.eye.0 + cos * r * far, self.eye.1 + y * far, self.eye.2 + sin * r * far), half) {
-                let shine = 0.3 + 0.25 * (clock * (0.4 + chance(i)) + i as f32).sin();
-                on.line((x - 0.0008, y), (x + 0.0008, y), shine * start, 0.2 + chance(i) * 0.6, 0.0024);
-            }
-        }
-        let Some(sky) = &self.sky else {
-            // It is being read: rings that look around.
-            for i in 0..3 {
-                let from = clock * (1.4 - i as f32 * 0.5);
-                for k in 0..40 {
-                    let at = |k: i32| {
-                        let (sin, cos) = (from + k as f32 / 40.0 * tau * 0.7).sin_cos();
-                        (cos * (0.09 + i as f32 * 0.03), sin * (0.09 + i as f32 * 0.03))
-                    };
-                    on.line(at(k), at(k + 1), k as f32 / 40.0, 0.7, 0.003);
-                }
-            }
-            return on;
+    fn draw(&mut self, changed: &[String], start: f32) -> Drawing {
+        let mut seen = Vec::new();
+        let mut drawing = Drawing { is_at_rest: self.is_at_rest, ..Drawing::default() };
+        let Some(graph) = &self.graph else {
+            self.seen.clear();
+            return drawing;
         };
-        // Everything starts in one point.
-        let big = ease(start);
-        let place = |group: usize| {
-            let ((x, y, z), r) = sky.places[group];
-            ((x * big, y * big, z * big), r * big)
-        };
-        let star = |node: usize| {
-            let ((x, y, z), _) = place(sky.atlas.nodes[node].group);
-            let (dx, dy, dz) = sky.stars[node];
-            (x + dx * big, y + dy * big, z + dz * big)
-        };
-        let flash = (-((start - 0.12) / 0.09).powi(2)).exp();
-        on.glow((WORDS as f32 / size.0 as f32 * half, 0.0), 0.5, flash * 0.9, 0.9);
-        let fog = |z: f32| (1.75 - z * 0.27).clamp(0.2, 1.15);
-        let chosen = self.hover.or(self.focus);
-        let is_searched = !self.words.is_empty();
-        let is_small = sky.atlas.is_small;
-        // Light between the groups.
-        for (from, group) in sky.atlas.groups.iter().enumerate() {
-            for &(to, threads) in &group.uses {
-                let is_near = chosen.is_none_or(|chosen| chosen == from || chosen == to);
-                let much = if !is_near || is_searched {
-                    0.1
-                } else if chosen.is_some() {
-                    1.0
-                } else if is_small {
-                    0.42
-                } else {
-                    0.7
-                };
-                let strong = (0.36 + 0.15 * (threads as f32).ln()).min(1.0) * much;
-                let (a, b) = (place(from).0, place(to).0);
-                // They bend a little, so there and back are two ways.
-                let lift = 0.16 + 0.1 * chance((from * 31 + to) as u32);
-                let middle = ((a.0 + b.0) / 2.0 + (b.2 - a.2) * lift, (a.1 + b.1) / 2.0 - lift * 0.6, (a.2 + b.2) / 2.0 - (b.0 - a.0) * lift);
-                let at = |t: f32| {
-                    let (u, v, w) = ((1.0 - t).powi(2), 2.0 * t * (1.0 - t), t * t);
-                    (a.0 * u + middle.0 * v + b.0 * w, a.1 * u + middle.1 * v + b.1 * w, a.2 * u + middle.2 * v + b.2 * w)
-                };
-                let mut last = None;
-                for i in 0..=18 {
-                    let here = self.see(at(i as f32 / 18.0), half);
-                    if let (Some((x, y, z)), Some((lx, ly))) = (here, last) {
-                        // Brighter where it arrives.
-                        on.line((lx, ly), (x, y), strong * fog(z) * (0.45 + i as f32 / 18.0 * 0.75), if chosen == Some(to) { 0.95 } else { 0.35 }, 0.0014);
-                    }
-                    last = here.map(|(x, y, _)| (x, y));
-                }
-                if much > 0.2 {
-                    for k in 0..(1 + (threads as f32).log10() as usize).min(3) {
-                        let t = (clock * 0.22 + chance((from * 7 + to * 13 + k * 5) as u32)).fract();
-                        if let Some((x, y, z)) = self.see(at(t), half) {
-                            on.glow((x, y), 0.02 / z.max(0.6), 1.1 * much.max(0.6) * fog(z) * big, 1.0);
-                        }
-                    }
+        let lit = self.lit();
+        let one = if let Some(Pick::File(file)) = self.hover.or(self.chosen).filter(|_| self.words.is_empty()) { Some(file) } else { None };
+        let is_lit = |file: usize| lit.as_ref().is_none_or(|lit| lit[file]);
+        // It unfolds from its middle.
+        let place = |file: usize| graph.places[file].map(|(x, y)| self.see((x * (0.25 + 0.75 * start), y * (0.25 + 0.75 * start))));
+        let (cols, rows) = (self.size.0 as f32, self.size.1 as f32);
+        let first = (WORDS + LEFT + 1) as f32;
+        let is_near = |(x, y): Point| x > first && x < cols + 4.0 && y > -3.0 && y < rows - 1.0;
+        // With many lines each one is fainter.
+        let faint = (0.5 / (1.0 + graph.atlas.links.len() as f32 / 500.0).sqrt()).max(0.13) * self.view.2.sqrt().clamp(1.0, 1.8);
+        for &(a, b) in &graph.atlas.links {
+            let (Some(from), Some(to)) = (place(a), place(b)) else { continue };
+            if !is_near(from) && !is_near(to) {
+                continue;
+            }
+            let is_own = one.is_some_and(|one| a == one || b == one);
+            let light = if is_own {
+                0.9
+            } else if one.is_some() {
+                0.05
+            } else if is_lit(a) && is_lit(b) {
+                faint
+            } else {
+                0.05
+            };
+            drawing.lines.push((from, to, if is_own { CHOSEN } else { 0 }, light * start));
+        }
+        let grow = self.view.2.powf(0.55);
+        for (file, node) in graph.atlas.nodes.iter().enumerate() {
+            let Some((x, y)) = place(file).filter(|at| is_near(*at)) else { continue };
+            let r = (radius(graph.lines(file)) * grow).min(1.7);
+            let is_changed = changed.iter().any(|name| node.name == *name || node.name.ends_with(&format!("/{name}")) || name.ends_with(&format!("/{}", node.name)));
+            let color = if one == Some(file) {
+                CHOSEN
+            } else if is_changed {
+                CHANGED
+            } else {
+                graph.folders[graph.home[file]].color
+            };
+            drawing.dots.push(((x, y), if is_changed || one == Some(file) { r * 1.25 } else { r }, color, if is_lit(file) || is_changed { 1.0 } else { 0.16 }));
+            seen.push((x, y, r, file));
+        }
+        // Lines end where the words begin, and never run below them.
+        for (from, to, ..) in &mut drawing.lines {
+            for (a, b) in [(*from, true), (*to, false)] {
+                let other = if b { *to } else { *from };
+                if a.0 < first && other.0 > first {
+                    let cut = (first, a.1 + (other.1 - a.1) * (first - a.0) / (other.0 - a.0));
+                    if b { *from = cut } else { *to = cut }
                 }
             }
         }
-        let is_changed = |name: &str| changed.iter().any(|file| file == name || name.ends_with(&format!("/{file}")) || file.ends_with(&format!("/{name}")));
-        self.seen.clear();
-        for (i, group) in sky.atlas.groups.iter().enumerate() {
-            let (at, r) = place(i);
-            let Some((x, y, z)) = self.see(at, half) else { continue };
-            let round = r * LENS / z;
-            self.seen.push(((x / half + 1.0) / 2.0 * size.0 as f32, (y + 0.5) * size.1 as f32, round / half / 2.0 * size.0 as f32, i));
-            let much = if chosen.is_some() && !self.is_part(i) { 0.25 } else { 1.0 };
-            let hue = if group.name == DATABASE { 1.7 } else { 0.1 + chance(i as u32 + 40) * 0.75 };
-            on.glow((x, y), (round * 1.9).min(0.6), 0.34 * much * much * (z / 1.6).min(1.0) * fog(z) * big, hue);
-            let is_chosen = chosen == Some(i);
-            for k in 0..3 {
-                let from = clock * (0.25 + chance((i * 3 + k) as u32) * 0.3) * if k == 1 { -1.0 } else { 1.0 } + k as f32 * 2.1;
-                let r = round * (1.12 + k as f32 * 0.06);
-                let long = if is_chosen { 1.9 } else { 0.9 };
-                let count = 14;
-                for j in 0..count {
-                    let at = |j: i32| {
-                        let (sin, cos) = (from + j as f32 / count as f32 * long).sin_cos();
-                        (x + cos * r, y + sin * r)
-                    };
-                    on.line(
-                        at(j),
-                        at(j + 1),
-                        (if is_chosen {
-                            1.15
-                        } else if is_small {
-                            0.3
-                        } else {
-                            0.62
-                        }) * much
-                            * fog(z)
-                            * big,
-                        hue,
-                        if is_chosen { 0.0026 } else { 0.0014 },
-                    );
-                }
-            }
-            for (rank, &node) in group.nodes.iter().take(MOST_DRAWN).enumerate() {
-                let Some((x, y, z)) = self.see(star(node), half) else { continue };
-                let about = &sky.atlas.nodes[node];
-                let weight = (1.0 + about.used as f32).ln();
-                let is_found = self.fits(&about.name);
-                let much = if is_searched { if is_found { 1.5 } else { 0.15 } } else { much };
-                let light = (0.9 + weight * 0.16).min(1.4) * much * fog(z) * big;
-                let wide = ((0.0085 + weight * 0.0036) / z.max(0.5)).clamp(0.0024, 0.02);
-                if about.is_table {
-                    // A small disk.
-                    let r = 0.03 / z;
-                    for k in 0..12 {
-                        let at = |k: i32| {
-                            let (sin, cos) = (k as f32 / 12.0 * tau).sin_cos();
-                            (x + cos * r, y + sin * r * 0.45)
-                        };
-                        on.line(at(k), at(k + 1), light, hue, 0.0018);
-                    }
-                } else {
-                    on.line((x - wide * 0.2, y), (x + wide * 0.2, y), light, hue + 0.12, wide);
-                }
-                if rank < 4 && weight > 1.0 || is_found || is_small {
-                    on.glow((x, y), wide * 5.0, 0.85 * much.min(1.2) * fog(z) * big, hue + 0.15);
-                }
-                if is_changed(&about.name) {
-                    let beat = (clock * 0.9).fract();
-                    on.glow((x, y), 0.05 / z.max(0.7), 1.0, 1.9);
-                    on.circle((x, y), 0.02 / z + beat * 0.05, 1.0 - beat, 1.9, 0.0026);
-                }
-            }
-        }
-        // Inside a group every thread of its own files can be seen.
-        if let Some(focus) = self.focus {
-            let mut count = 0;
-            for &(from, to) in &sky.atlas.links {
-                let (a, b) = (sky.atlas.nodes[from].group, sky.atlas.nodes[to].group);
-                if a != focus && b != focus || count > 900 {
-                    continue;
-                }
-                count += 1;
-                if let (Some(p), Some(q)) = (self.see(star(from), half), self.see(star(to), half)) {
-                    on.line((p.0, p.1), (q.0, q.1), if a == b { 0.3 } else { 0.16 }, 0.55, 0.0011);
-                }
-            }
-        }
-        on
+        self.seen = seen;
+        drawing
     }
 
-    fn write(&mut self, canvas: &mut Grid, screen: &mut Screen, theme: &Theme, shape: f32, changed: &[String]) {
+    fn write(&mut self, canvas: &mut Grid, screen: &mut Screen, theme: &Theme, changed: &[String]) {
         let (cols, rows) = self.size;
-        let half = cols as f32 / (rows as f32 * shape) / 2.0;
         let palette = &theme.palette;
         let plain = Cell::default();
         let (quiet, strong, key) = (plain.fg(palette.soft), plain.at(BOLD), plain.fg(palette.menu));
+        let colors = glass::colors(theme);
         let mut put = |x: usize, y: usize, text: &str, style: Cell, room: usize| -> usize {
             if y >= rows || x >= cols {
                 return 0;
@@ -614,174 +636,150 @@ impl Open {
             canvas.cells[y * cols + x..y * cols + x + cells.len()].copy_from_slice(&cells);
             cells.len()
         };
-        self.names.clear();
-        let Some(sky) = &self.sky else {
-            let text = self.trouble.unwrap_or("Reading your project");
-            let x = ((WORDS + cols).saturating_sub(text.chars().count())) / 2;
-            put(x, rows / 2 + rows / 5, text, strong, cols);
+        let mut names: Vec<(Area, Pick)> = Vec::new();
+        let hubs = self.hubs(8);
+        let Some(graph) = &self.graph else {
+            let text = self.trouble.unwrap_or("Reading your project…");
+            put((WORDS + cols).saturating_sub(text.chars().count()) / 2, rows / 2, text, strong, cols);
             put(LEFT, rows - 2, "Esc back", quiet, WORDS);
+            self.names.clear();
             return;
         };
-        let atlas = &sky.atlas;
-        // The names of the groups, the nearest first. One that has no room is left out.
-        let mut spots: Vec<(f32, f32, f32, f32, usize)> = atlas
-            .groups
-            .iter()
-            .enumerate()
-            .filter_map(|(i, _)| {
-                let (at, r) = sky.places[i];
-                let (x, y, z) = self.see(at, half)?;
-                Some((z, (x / half + 1.0) / 2.0 * cols as f32, (y + 0.5) * rows as f32, r * LENS / z * rows as f32, i))
-            })
-            .collect();
-        let chosen = self.hover.or(self.focus);
-        spots.sort_by(|a, b| (chosen != Some(a.4)).cmp(&(chosen != Some(b.4))).then(a.0.total_cmp(&b.0)));
+        let nodes = &graph.atlas.nodes;
+        let pick = self.hover.or(self.chosen);
+        let lit = self.lit();
+
+        // Names below the dots: of what is lit, or of those with the most lines. The closer you are, the more of them.
+        let most = if lit.is_some() { 40 } else { (12.0 * self.view.2.powf(1.6)) as usize };
+        let mut named_ones: Vec<&(f32, f32, f32, usize)> = self.seen.iter().filter(|spot| lit.as_ref().is_none_or(|lit| lit[spot.3])).collect();
+        let one = if let Some(Pick::File(file)) = pick { Some(file) } else { None };
+        named_ones.sort_by_key(|spot| (Some(spot.3) != one, std::cmp::Reverse(graph.lines(spot.3)), spot.3));
         let mut taken: Vec<Area> = vec![(0, 0, WORDS + LEFT + 1, rows), (0, rows - 2, cols, 2)];
+        // Large dots are not written over either.
+        let cover = |&(x, y, r, _): &(f32, f32, f32, usize)| {
+            let (left, top) = ((x - r).max(0.0) as usize, (y - r * 0.6).max(0.0) as usize);
+            (left, top, ((x + r).max(0.0) as usize + 1).saturating_sub(left), ((y + r * 0.6).max(0.0) as usize + 1).saturating_sub(top))
+        };
+        taken.extend(self.seen.iter().filter(|spot| spot.2 > 0.6 && lit.as_ref().is_none_or(|lit| lit[spot.3])).map(cover));
         let is_free = |taken: &[Area], (left, top, wide, tall): Area| {
             left + wide < cols && top + tall < rows && taken.iter().all(|&(x, y, w, h)| left > x + w || x > left + wide || top >= y + h || y >= top + tall)
         };
-        for (z, x, y, r, i) in spots {
-            let group = &atlas.groups[i];
-            let name = if atlas.is_small { named(&group.name) } else { short(&group.name) };
-            let count = if self.words.is_empty() {
-                if atlas.is_small && chosen != Some(i) && group.name != DATABASE { String::new() } else { size_of(atlas, i) }
-            } else {
-                match group.nodes.iter().filter(|&&node| self.fits(&atlas.nodes[node].name)).count() {
-                    0 => continue,
-                    found => format!("{found} found"),
-                }
-            };
-            let wide = name.chars().count().max(count.chars().count());
-            let (left, top) = (x - wide as f32 / 2.0, y + r.min(rows as f32 * 0.4) + 1.0);
-            if left < 0.0 || top < 0.0 {
+        for &&(x, y, r, file) in named_ones.iter().take(most) {
+            let name = &graph.names[file];
+            let wide = name.chars().count();
+            let (left, top) = (x - wide as f32 / 2.0, (y + r).ceil());
+            // What you point at always has its name.
+            let others = if one == Some(file) { &taken[..2] } else { &taken[..] };
+            if left < 0.0 || top < 0.0 || !is_free(others, (left as usize, top as usize, wide, 1)) {
                 continue;
             }
-            let area = (left as usize, top as usize, wide, if count.is_empty() { 1 } else { 2 });
-            if !is_free(&taken, area) {
-                continue;
-            }
+            let area = (left as usize, top as usize, wide, 1);
             taken.push(area);
-            let is_chosen = chosen == Some(i);
-            let style = if is_chosen {
-                key.at(BOLD)
-            } else if z < 3.4 && self.is_part(i) {
-                strong
-            } else {
-                quiet
-            };
-            put(area.0 + (wide - name.chars().count()) / 2, area.1, &name, style, wide);
-            put(area.0 + (wide - count.chars().count()) / 2, area.1 + 1, &count, quiet, wide);
-            self.names.push((area, i));
-        }
-        // Names of files: those of the group you are in, or of the whole project when it is small.
-        let files: Vec<usize> = match self.focus {
-            _ if atlas.is_small => Vec::new(),
-            Some(focus) => atlas.groups[focus].nodes.iter().copied().take(14).collect(),
-            None if !self.words.is_empty() => {
-                let mut all: Vec<usize> = (0..atlas.nodes.len()).filter(|&node| self.words.is_empty() || self.fits(&atlas.nodes[node].name)).collect();
-                all.sort_by_key(|&node| std::cmp::Reverse(atlas.nodes[node].used));
-                all.truncate(12);
-                all
-            }
-            None => Vec::new(),
-        };
-        for node in files {
-            let about = &atlas.nodes[node];
-            let ((x, y, z), (dx, dy, dz)) = (sky.places[about.group].0, sky.stars[node]);
-            let Some((x, y, _)) = self.see((x + dx, y + dy, z + dz), half) else { continue };
-            let name = &named(&about.name);
-            let (x, y) = ((x / half + 1.0) / 2.0 * cols as f32 + 2.0, (y + 0.5) * rows as f32);
-            if x < 0.0 || y < 0.0 {
-                continue;
-            }
-            let area = (x as usize, y as usize, name.chars().count(), 1);
-            if is_free(&taken, area) {
-                taken.push(area);
-                put(area.0, area.1, name, if self.words.is_empty() { plain.fg(palette.menu) } else { key.at(BOLD) }, area.2);
-            }
+            put(
+                area.0,
+                area.1,
+                name,
+                if one == Some(file) {
+                    key.at(BOLD)
+                } else if lit.is_some() {
+                    plain
+                } else {
+                    quiet
+                },
+                wide,
+            );
+            names.push((area, Pick::File(file)));
         }
 
         // The words on the left.
-        let wide = WORDS - 2;
+        let last = rows.saturating_sub(4);
+        let number = |count: usize| if count < 10_000 { count.to_string() } else { format!("{}k", count / 1000) };
+        let several = |count: usize, one: &str, many: &str| format!("{} {}", number(count), if count == 1 { one } else { many });
         let mut y = 1;
-        let number = |count: usize| match count {
-            0..=9_999 => count.to_string(),
-            _ => format!("{}k", count / 1000),
-        };
-        let title = |put: &mut dyn FnMut(usize, usize, &str, Cell, usize) -> usize, y: &mut usize, text: &str| {
-            let size = put(LEFT, *y, text, quiet, wide);
-            put(LEFT + size + 1, *y, &"─".repeat(wide.saturating_sub(size + 1)), plain.fg(palette.rule), wide.saturating_sub(size + 1));
+        let list = |put: &mut dyn FnMut(usize, usize, &str, Cell, usize) -> usize, names: &mut Vec<(Area, Pick)>, y: &mut usize, title: &str, files: &[usize], most: usize| {
+            if files.is_empty() || *y + 1 >= last {
+                return;
+            }
+            put(LEFT, *y, title, quiet, WORDS);
+            *y += 1;
+            for &file in files.iter().take(last.saturating_sub(*y).min(most)) {
+                let is_table = nodes[file].is_table;
+                put(LEFT, *y, if is_table { "▪" } else { "●" }, plain.fg(colors[graph.folders[graph.home[file]].color as usize]), 1);
+                put(LEFT + 2, *y, &graph.names[file], if pick == Some(Pick::File(file)) { key.at(BOLD) } else { plain }, WORDS - 3);
+                names.push(((LEFT, *y, WORDS, 1), Pick::File(file)));
+                *y += 1;
+            }
+            if files.len() > most.min(last.saturating_sub(*y) + most) {
+                put(LEFT + 2, *y, &format!("and {} more", files.len() - most), quiet, WORDS - 3);
+                *y += 1;
+            }
             *y += 1;
         };
-        let last = rows.saturating_sub(4);
-        match self.focus.or(self.hover) {
-            None => {
-                put(LEFT, y, &atlas.name, strong, wide);
-                let tables = if atlas.tables > 0 { format!(" · {} tables", atlas.tables) } else { String::new() };
-                put(LEFT, y + 1, &format!("{} files · {} lines{tables}", number(atlas.files), number(atlas.lines)), quiet, wide);
+        match self.chosen.or(self.hover.filter(|pick| matches!(pick, Pick::File(_)))) {
+            Some(Pick::File(file)) => {
+                put(LEFT, y, &graph.names[file], key.at(BOLD), WORDS);
+                put(LEFT, y + 1, &if nodes[file].is_table { "a table of the database".into() } else { graph.folders[graph.home[file]].name.clone() }, quiet, WORDS);
                 y += 3;
-                title(&mut put, &mut y, "LANGUAGES");
-                for (name, lines) in atlas.languages.iter().take(last.saturating_sub(y).min(5)) {
-                    let percent = lines * 100 / atlas.lines.max(1);
-                    put(LEFT, y, name, plain, 12);
-                    let full = (percent * 14).div_ceil(100);
-                    for i in 0..14 {
-                        put(LEFT + 13 + i, y, if i < full { "━" } else { "─" }, plain.fg(if i < full { theme.glow(i as f64 / 28.0) } else { palette.rule }), 1);
-                    }
-                    put(LEFT + 29, y, &format!("{:>3}%", percent.max(1)), quiet, 5);
+                let room = (last.saturating_sub(y + 4) / 2).clamp(3, 12);
+                list(&mut put, &mut names, &mut y, &format!("NEEDS {}", several(graph.needs[file].len(), "FILE", "FILES")), &graph.needs[file], room);
+                list(&mut put, &mut names, &mut y, &format!("NEEDED BY {}", several(graph.needed_by[file].len(), "FILE", "FILES")), &graph.needed_by[file], room);
+                if graph.lines(file) == 0 {
+                    put(LEFT, y, "It stands alone. Nobody needs it.", quiet, WORDS);
+                }
+            }
+            Some(Pick::Folder(at)) => {
+                let folder = &graph.folders[at];
+                put(LEFT, y, &folder.name, key.at(BOLD), WORDS);
+                put(
+                    LEFT,
+                    y + 1,
+                    &if folder.name == DATABASE { several(folder.files.len(), "table", "tables") } else { several(folder.files.len(), "file", "files") },
+                    quiet,
+                    WORDS,
+                );
+                y += 3;
+                let room = last.saturating_sub(y + 2).clamp(1, 20);
+                list(&mut put, &mut names, &mut y, if folder.name == DATABASE { "TABLES" } else { "MOST NEEDED FIRST" }, &folder.files, room);
+            }
+            None => {
+                let atlas = &graph.atlas;
+                put(LEFT, y, &atlas.name, strong, WORDS);
+                put(LEFT, y + 1, &format!("{} · {} lines of code", several(atlas.files, "file", "files"), number(atlas.lines)), quiet, WORDS);
+                y += 3;
+                put(LEFT, y, "FOLDERS", quiet, WORDS);
+                y += 1;
+                let room = (last.saturating_sub(y) * 3 / 5).clamp(2, 12);
+                for (i, folder) in graph.folders.iter().enumerate().take(room) {
+                    let count = number(folder.files.len());
+                    put(LEFT, y, "●", plain.fg(colors[folder.color as usize]), 1);
+                    put(LEFT + 2, y, &folder.name, if pick == Some(Pick::Folder(i)) { key.at(BOLD) } else { plain }, WORDS - 4 - count.len());
+                    put(LEFT + WORDS - 1 - count.len(), y, &count, quiet, count.len());
+                    names.push(((LEFT, y, WORDS, 1), Pick::Folder(i)));
+                    y += 1;
+                }
+                if graph.folders.len() > room {
+                    put(LEFT + 2, y, &format!("and {} more", graph.folders.len() - room), quiet, WORDS - 3);
                     y += 1;
                 }
                 y += 1;
-                let mut hubs: Vec<&atlas::Node> = atlas.nodes.iter().filter(|node| node.used > 0 && !node.is_table).collect();
-                hubs.sort_by_key(|node| std::cmp::Reverse(node.used));
-                if !hubs.is_empty() && y + 2 < last {
-                    title(&mut put, &mut y, "EVERYBODY NEEDS");
-                    for node in hubs.iter().take(last.saturating_sub(y).min(7)) {
-                        self::line(&mut put, y, &node.name, node.used, plain, quiet, wide);
-                        y += 1;
-                    }
-                }
-            }
-            Some(at) => {
-                let group = &atlas.groups[at];
-                put(LEFT, y, &group.name, key.at(BOLD), wide);
-                put(LEFT, y + 1, &size_of(atlas, at), quiet, wide);
-                y += 3;
-                for (name, list) in [("NEEDS", &group.uses), ("IS NEEDED BY", &group.used_by)] {
-                    if list.is_empty() || y + 2 >= last {
-                        continue;
-                    }
-                    title(&mut put, &mut y, name);
-                    for &(other, threads) in list.iter().take(last.saturating_sub(y).min(5)) {
-                        self::line(&mut put, y, &atlas.groups[other].name, if atlas.is_small { 0 } else { threads }, plain, quiet, wide);
-                        y += 1;
-                    }
-                    y += 1;
-                }
-                if y + 2 < last && (!atlas.is_small || group.name == DATABASE) {
-                    title(&mut put, &mut y, if group.name == DATABASE { "TABLES" } else { "MAIN FILES" });
-                    for &node in group.nodes.iter().take(last - y).take(8) {
-                        let node = &atlas.nodes[node];
-                        self::line(&mut put, y, &node.name, node.used, plain, quiet, wide);
-                        y += 1;
-                    }
+                if y + 3 < last {
+                    list(&mut put, &mut names, &mut y, "MOST NEEDED FILES", &hubs, 8);
                 }
             }
         }
-        let changes = changed.len();
-        if changes > 0 {
-            put(LEFT, rows - 4, &format!("● {changes} changed by Codex right now"), plain.fg(Color::rgb(if theme.light { 0xc25a00 } else { 0xff9d3c })), wide);
+        if !changed.is_empty() {
+            put(LEFT, rows - 4, &format!("● {} changed by Codex", several(changed.len(), "file", "files")), plain.fg(colors[CHANGED as usize]), WORDS);
         }
         let mut x = LEFT;
         if self.words.is_empty() {
-            let ask = if self.focus.is_some() { "ask Codex about it" } else { "ask Codex to explain it" };
+            let ask = if self.chosen.is_some() { "ask Codex about it" } else { "ask Codex to explain it all" };
             for (name, about) in [
-                ("drag", "turn"),
-                ("wheel", "closer"),
-                ("click", "go inside"),
+                ("wheel", "zoom"),
+                ("drag", "move"),
+                ("click", "keep it lit"),
                 ("type", "find a file"),
                 ("Enter", ask),
-                ("Esc", if self.focus.is_some() { "back" } else { "close" }),
+                ("Esc", if self.chosen.is_some() { "back" } else { "close" }),
             ] {
                 if x + name.len() + about.len() + 4 > cols {
                     break;
@@ -791,52 +789,18 @@ impl Open {
             }
         } else {
             x += put(x, rows - 2, "❯ ", key.at(BOLD), 2);
-            x += put(x, rows - 2, &self.words.clone(), strong, LONGEST + 2);
+            x += put(x, rows - 2, &self.words, strong, LONGEST + 2);
             x += put(x, rows - 2, "▏", key, 1) + 2;
             put(x, rows - 2, if self.best().is_some() { "Enter goes there · Esc clears" } else { "Nothing has that name" }, quiet, 40);
         }
+        self.names = names;
     }
 }
 
-/// A name and its number at the right edge. Of a long path the end counts.
-fn line(put: &mut dyn FnMut(usize, usize, &str, Cell, usize) -> usize, y: usize, name: &str, count: u32, style: Cell, quiet: Cell, wide: usize) {
-    let count = if count == 0 { String::new() } else { count.to_string() };
-    let room = wide - count.len() - 1;
-    let long = name.chars().count();
-    let name = if long > room { format!("…{}", name.chars().skip(long + 1 - room).collect::<String>()) } else { name.into() };
-    put(LEFT, y, &name, style, room);
-    put(LEFT + wide - count.len(), y, &count, quiet, count.len());
-}
-
-/// What stands below a name.
-fn size_of(atlas: &Atlas, at: usize) -> String {
-    let group = &atlas.groups[at];
-    let count = group.nodes.len();
-    let word = |one: &'static str, many: &'static str| if count == 1 { one } else { many };
-    match () {
-        _ if group.name == DATABASE => format!("{count} {}", word("table", "tables")),
-        _ if atlas.is_small => match atlas.nodes[group.nodes[0]].used {
-            0 => "nobody needs it".into(),
-            1 => "1 file needs it".into(),
-            used => format!("{used} files need it"),
-        },
-        _ => format!("{count} {}", word("file", "files")),
-    }
-}
-
-/// The name of a file. One like `index.ts` says nothing without its folder.
-fn named(path: &str) -> String {
+/// A file with its folder.
+fn tail(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
-    let last = parts[parts.len() - 1];
-    let is_common = ["index.", "mod.", "main.", "page.", "layout.", "route.", "handler.", "steps.", "__init__."].iter().any(|start| last.starts_with(start));
-    if is_common && parts.len() > 1 { parts[parts.len() - 2..].join("/") } else { last.into() }
-}
-
-/// The last two folders of a path.
-fn short(name: &str) -> String {
-    let parts: Vec<&str> = name.split('/').collect();
-    let from = parts.len().saturating_sub(2);
-    parts[from..].join("/").chars().take(28).collect()
+    parts[parts.len().saturating_sub(2)..].join("/")
 }
 
 #[cfg(test)]
@@ -847,8 +811,8 @@ mod tests {
         let mut map = Map::default();
         map.show(folder.into(), 1_000);
         let (mut canvas, mut screen) = (Grid::new(160, 44), Screen::new(160, 44));
-        for i in 0..400 {
-            map.paint(&mut canvas, &mut screen, &Theme::named(""), 2.0, &[], 1_000 + i);
+        for i in 0..2000 {
+            map.paint(&mut canvas, &mut screen, &Theme::named(""), 2.0, &[], (1_000 + i, 50));
             if map.open.as_ref().unwrap().coming.is_none() {
                 break;
             }
@@ -859,49 +823,71 @@ mod tests {
 
     fn words(map: &mut Map, now: i64) -> String {
         let (mut canvas, mut screen) = (Grid::new(160, 44), Screen::new(160, 44));
-        map.paint(&mut canvas, &mut screen, &Theme::named(""), 2.0, &["src/map.rs".into()], now);
+        map.paint(&mut canvas, &mut screen, &Theme::named(""), 2.0, &["src/map.rs".into()], (now, 50));
         (0..44).map(|y| screen.text(canvas.row(y)) + "\n").collect()
     }
 
-    #[test]
-    fn shows_this_very_project() {
-        let mut map = map(env!("CARGO_MANIFEST_DIR"));
+    fn settle(map: &mut Map, from: i64) -> String {
         for i in 0..60 {
-            words(&mut map, 2_000 + i * 80);
+            words(map, from + i * 60);
         }
-        let text = words(&mut map, 9_000);
-        for wanted in ["LANGUAGES", "Rust", "EVERYBODY NEEDS", "src", "1 changed by Codex", "ask Codex"] {
-            assert!(text.contains(wanted), "{wanted}\n{text}");
-        }
-        // Inside a group, one step back, and out.
-        assert_eq!(map.handle(b"\t", 9_100), None);
-        assert!(words(&mut map, 9_300).contains("Esc back"));
-        map.handle(b"\x1b", 9_400);
-        assert!(words(&mut map, 9_500).contains("LANGUAGES") && map.is_open());
-        map.handle(b"grid", 9_600);
-        assert!(words(&mut map, 9_700).contains("Enter goes there"));
-        assert_eq!(map.handle(b"\r", 9_800), None);
-        assert_eq!(map.open.as_ref().unwrap().focus, map.open.as_ref().unwrap().sky.as_ref().unwrap().atlas.groups.iter().position(|group| group.name == "src/grid.rs"));
-        // Enter asks, and it is you who sends it.
-        let Some(Wish::Ask(question)) = map.handle(b"\r", 9_900) else { panic!() };
-        assert!(question.starts_with("Explain what src/grid.rs does") && !question.contains('\n') && !map.is_open());
+        assert!(!map.is_moving(0), "it never rests");
+        words(map, from + 3_600)
     }
 
     #[test]
-    fn mouse_turns_and_chooses() {
+    fn shows_this_very_project_and_rests() {
         let mut map = map(env!("CARGO_MANIFEST_DIR"));
-        for i in 0..60 {
-            words(&mut map, 2_000 + i * 80);
+        let text = settle(&mut map, 10_000);
+        for wanted in ["FOLDERS", "src", "MOST NEEDED FILES", "grid.rs", "1 file changed by Codex", "ask Codex"] {
+            assert!(text.contains(wanted), "{wanted}\n{text}");
         }
-        let (area, group) = map.open.as_ref().unwrap().names[0];
-        let at = format!("{};{}", area.0 + 1, area.1 + 1);
-        map.handle(format!("\x1b[<0;{at}M\x1b[<0;{at}m").as_bytes(), 8_000);
-        assert_eq!(map.open.as_ref().unwrap().focus, Some(group));
-        let before = map.open.as_ref().unwrap().wanted;
-        // Dragging turns it and chooses nothing.
-        map.handle(b"\x1b[<0;100;20M\x1b[<32;120;24M\x1b[<0;120;24m\x1b[<64;100;20M", 8_100);
+        // Through the folders, to a file by its name, and back out.
+        assert_eq!(map.handle(b"\t", 0), None);
+        assert!(settle(&mut map, 20_000).contains("MOST NEEDED FIRST"));
+        map.handle(b"\x1b", 0);
+        assert!(settle(&mut map, 30_000).contains("FOLDERS") && map.is_open());
+        map.handle(b"grid", 0);
+        assert!(words(&mut map, 40_000).contains("Enter goes there"));
+        assert_eq!(map.handle(b"\r", 0), None);
+        let text = settle(&mut map, 50_000);
+        assert!(text.contains("NEEDS 1 FILE") && text.contains("NEEDED BY") && text.contains("color.rs"), "{text}");
+        // Enter asks, and it is you who sends it.
+        let Some(Wish::Ask(question)) = map.handle(b"\r", 0) else { panic!() };
+        assert!(question.starts_with("Explain what src/grid.rs does") && question.contains("It needs src/color.rs") && !question.contains('\n') && !map.is_open());
+    }
+
+    #[test]
+    fn the_mouse_points_moves_and_zooms() {
+        let mut map = map(env!("CARGO_MANIFEST_DIR"));
+        settle(&mut map, 10_000);
         let open = map.open.as_ref().unwrap();
-        assert!(open.wanted.0 > before.0 && open.wanted.1 > before.1 && open.wanted.2 < before.2 && open.focus == Some(group));
+        // A dot with some room around it.
+        let room = |at: usize| {
+            (0..open.seen.len())
+                .filter(|other| *other != at)
+                .map(|other| (open.seen[at].0 - open.seen[other].0).hypot((open.seen[at].1 - open.seen[other].1) * 2.0))
+                .fold(f32::MAX, f32::min)
+        };
+        let best = (0..open.seen.len()).filter(|&at| open.seen[at].2 > 0.3).max_by(|a, b| room(*a).total_cmp(&room(*b))).unwrap();
+        let (x, y, _, file) = open.seen[best];
+        let at = format!("{};{}", x as usize + 1, y as usize + 1);
+        map.handle(format!("\x1b[<35;{at}M").as_bytes(), 0);
+        assert_eq!(map.open.as_ref().unwrap().hover, Some(Pick::File(file)));
+        map.handle(format!("\x1b[<0;{at}M\x1b[<0;{at}m\x1b[<35;1;44M").as_bytes(), 0);
+        assert_eq!(map.open.as_ref().unwrap().chosen, Some(Pick::File(file)));
+        // What is under the hand stays there while you zoom.
+        settle(&mut map, 20_000);
+        map.handle(format!("\x1b[<64;{at}M\x1b[<64;{at}M").as_bytes(), 0);
+        settle(&mut map, 30_000);
+        let open = map.open.as_ref().unwrap();
+        let now = open.seen.iter().find(|spot| spot.3 == file).unwrap();
+        assert!(open.view.2 > 1.4 && (now.0 - x).abs() < 1.5 && (now.1 - y).abs() < 1.0, "{x} {y} {now:?}");
+        // Dragging moves it and chooses nothing.
+        let before = open.wanted;
+        map.handle(b"\x1b[<0;100;20M\x1b[<32;120;24M\x1b[<0;120;24m", 0);
+        let open = map.open.as_ref().unwrap();
+        assert!(open.wanted.0 < before.0 && open.wanted.1 < before.1 && open.chosen == Some(Pick::File(file)));
     }
 
     #[test]
@@ -916,13 +902,37 @@ mod tests {
                     .enumerate()
             {
                 assert_eq!(map.handle(key, 10_000), None);
-                map.paint(&mut canvas, &mut screen, &theme, 2.0, &[], 10_000 + (i * 20 + k) as i64 * 100);
+                map.paint(&mut canvas, &mut screen, &theme, 2.0, &[], (10_000 + (i * 20 + k) as i64 * 100, 50));
                 assert!(map.is_open());
             }
         }
         let (mut canvas, mut screen) = (Grid::new(69, 20), Screen::new(69, 20));
-        map.paint(&mut canvas, &mut screen, &theme, 2.0, &[], 90_000);
+        map.paint(&mut canvas, &mut screen, &theme, 2.0, &[], (90_000, 50));
         assert!(!map.is_open());
+    }
+
+    #[test]
+    fn large_and_tiny_projects_have_a_place_for_everybody() {
+        for count in [1, 2, 7, 1400] {
+            let links: Vec<(usize, usize)> = (1..count).map(|i| (i, i / 7)).collect();
+            let home: Vec<usize> = (0..count).map(|i| i % 5).collect();
+            let places = arrange(count, &links, &home);
+            assert!(places.len() == count && places.iter().all(|(x, y)| x.is_finite() && y.is_finite() && x.abs() < 3.5 && y.abs() < 2.5));
+        }
+    }
+
+    #[test]
+    fn no_dot_lies_on_another_one() {
+        // Everybody knows everybody, which pulls all of them into one place.
+        let links: Vec<(usize, usize)> = (0..50).flat_map(|a| (0..a).filter(move |b| (a * 7 + b) % 3 > 0).map(move |b| (a, b))).collect();
+        let places = arrange(50, &links, &[0; 50]);
+        let lines = |at: usize| links.iter().filter(|(a, b)| *a == at || *b == at).count();
+        for a in 0..50 {
+            for b in 0..a {
+                let far = ((places[a].0 - places[b].0).powi(2) + (places[a].1 - places[b].1).powi(2)).sqrt();
+                assert!(far * ROWS > (radius(lines(a)) + radius(lines(b))) * 0.95, "{a} {b} {far}");
+            }
+        }
     }
 
     #[test]

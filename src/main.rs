@@ -4,12 +4,16 @@ mod answers;
 mod app;
 mod atlas;
 mod avatar;
+mod board;
 mod chats;
+mod chess;
 mod color;
 mod config;
 mod deck;
+mod glass;
 mod grid;
 mod hud;
+mod ink;
 mod keys;
 mod launch;
 mod line;
@@ -20,20 +24,22 @@ mod paint;
 mod paste;
 mod persona;
 mod pictures;
+mod pieces;
 mod player;
 mod pty;
 mod recall;
 mod screen;
+mod session;
 mod setup;
 mod sidebar;
 mod skin;
+mod slash;
 mod sound;
 mod sprite;
 mod stage;
 mod statusline;
-mod suit;
 mod voice;
-mod world;
+mod work;
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -97,7 +103,7 @@ fn replay(args: &[&str]) {
 
 fn show_settings() {
     let config = config::Config::load();
-    println!("theme        {}\navatar       {}\nworld        {}", config.theme, config.avatar, config.world);
+    println!("theme        {}\navatar       {}", config.theme, config.avatar);
     for (name, value, about) in
         [("name", &config.name, "what your assistant is called"), ("you", &config.you, "what it calls you"), ("speaker", &config.speaker, "the voice it speaks with")]
     {
@@ -108,6 +114,7 @@ fn show_settings() {
         let state = if config.is_on(switch.name) { "\x1b[1mon \x1b[0m" } else { "\x1b[2moff\x1b[0m" };
         println!("{:<12} {state}  \x1b[2m{}\x1b[0m", switch.name, switch.about);
     }
+    println!("{:<12} {}    \x1b[2mhow well your opponent plays chess, from 1 to {}\x1b[0m", "chess_level", config.level + 1, chess::LEVELS.len());
     println!("\nChange one with: moonstone set sound on");
 }
 
@@ -119,12 +126,13 @@ fn change_setting(name: &str, value: &str) -> i32 {
         }
         return save(name, &format!("\"{value}\""), &format!("{name} is {value} now"));
     }
-    if name == "world" {
-        if !world::PLACES.iter().any(|place| place.name == value) {
-            eprintln!("Use one of these: {}", world::PLACES.map(|place| place.name).join(", "));
+    if name == "chess_level" {
+        let most = chess::LEVELS.len();
+        if !value.parse().is_ok_and(|level: usize| (1..=most).contains(&level)) {
+            eprintln!("Use a number from 1 to {most}: moonstone set chess_level 4");
             return 2;
         }
-        return save(name, &format!("\"{value}\""), &format!("The suit takes you to {value} now"));
+        return save(name, value, &format!("Your opponent plays at level {value} of {most} now"));
     }
     let Some(switch) = config::SWITCHES.iter().find(|switch| switch.name == name) else {
         eprintln!("There is no setting called {name}. See them all with: moonstone settings");

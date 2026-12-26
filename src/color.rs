@@ -94,6 +94,12 @@ pub struct Palette {
     pub aurora: [Color; 6],
 }
 
+impl Palette {
+    pub fn amber_or_code(&self) -> Color {
+        if self.amber.is_none() { Color::rgb(0xe5c07b) } else { self.amber }
+    }
+}
+
 const DARK: Palette = Palette {
     soft: c(0xa8a8a8),
     rule: c(0x5c6068),

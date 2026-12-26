@@ -12,7 +12,6 @@ use crate::keys;
 use crate::motion::Motion;
 use crate::screen::Screen;
 use crate::sidebar::Gauge;
-use crate::world::PLACES;
 
 type Area = (usize, usize, usize, usize);
 
@@ -49,6 +48,8 @@ pub enum Act {
     Map,
     /// Opens the sheet for this project.
     Notes,
+    /// Opens or closes the board.
+    Chess,
     Page(Page),
     /// Shows a setting without keeping it, or keeps it.
     Try(&'static str, &'static str),
@@ -64,11 +65,7 @@ pub enum Page {
     Companions,
     Switches,
     Videos,
-    Worlds,
 }
-
-/// The row that takes the suit off.
-pub const NO_WORLD: &str = "off";
 
 struct Row {
     name: Cow<'static, str>,
@@ -90,13 +87,14 @@ const fn next(name: &'static str, about: &'static str, key: &'static str, act: A
 }
 
 /// What you need every day, the most used first.
-const MAIN: [Row; 19] = [
+const MAIN: [Row; 20] = [
     row("Ask on the side", "a second chat, right next to this one", "/side", Act::Side),
     row("Talk", "live and out loud, hands-free", "/talk", Act::Talk),
     row("Play a video", "right here, with its sound", "/play", Act::Page(Page::Videos)),
     row("Right side", "hide it or show it", "/panel", Act::Panel),
-    next("Suit up", "step inside, this window becomes a room", "/suit", Act::Page(Page::Worlds)),
-    row("Map", "fly through your project in 3D", "/map", Act::Map),
+    next("Steps", "everything Codex does, in full", "/steps", Act::Flip("steps")),
+    row("Chess", "play while Codex works", "/chess", Act::Chess),
+    row("Map", "your files and who needs whom", "/map", Act::Map),
     row("Notes", "write and draw next to your chat", "/notes", Act::Notes),
     next("Model", "which one, and how hard it thinks", "/model", Act::Command("/model")),
     row("Go back", "change an earlier message", "esc esc", Act::Rewind),
@@ -143,8 +141,6 @@ pub struct Deck {
     area: Option<Area>,
     pub theme: String,
     pub avatar: String,
-    /// The room of the suit, or nothing while it is off.
-    pub world: String,
     /// Which switches are on.
     pub on: Vec<bool>,
     /// The videos in the folder you work in.
@@ -190,12 +186,6 @@ impl Deck {
             Page::Main => MAIN.into_iter().chain(MORE).collect(),
             Page::Themes => THEMES.iter().map(|theme| row(theme.name, theme.about, "", Act::Keep("theme", theme.name))).collect(),
             Page::Companions => AVATARS.iter().map(|avatar| row(avatar.name, "", "", Act::Keep("avatar", avatar.name))).collect(),
-            Page::Worlds => PLACES
-                .iter()
-                .map(|place| (place.name, place.about))
-                .chain([(NO_WORLD, "back to the normal look")])
-                .map(|(name, about)| row(name, about, "", Act::Keep("world", name)))
-                .collect(),
             Page::Videos => self
                 .videos
                 .iter()
@@ -298,9 +288,13 @@ impl Deck {
     fn go(&mut self, act: &Act, now: i64, acts: &mut Vec<Act>) {
         match act {
             Act::Page(page) => self.turn(*page, now),
+            // You want to see the chat, not the menu.
+            Act::Flip("steps") => {
+                acts.push(act.clone());
+                self.shut();
+            }
             Act::Flip(_) => acts.push(act.clone()),
-            // You want to see the room, not the menu.
-            Act::Keep(name, _) if *name != "world" => {
+            Act::Keep(..) => {
                 acts.push(act.clone());
                 self.turn(Page::Main, now);
             }
@@ -316,8 +310,6 @@ impl Deck {
         let (at, before) = match page {
             Page::Themes => chosen(&mut THEMES.iter().map(|theme| theme.name), &self.theme),
             Page::Companions => chosen(&mut AVATARS.iter().map(|avatar| avatar.name), &self.avatar),
-            Page::Worlds if self.world.is_empty() => (0, NO_WORLD),
-            Page::Worlds => chosen(&mut PLACES.iter().map(|place| place.name), &self.world),
             _ => (0, ""),
         };
         self.open = Some(Open { page, since: now, words: String::new(), at, first: 0, before });
@@ -330,7 +322,6 @@ impl Deck {
         match page {
             Page::Themes => acts.push(Act::Try("theme", open.before)),
             Page::Companions => acts.push(Act::Try("avatar", open.before)),
-            Page::Worlds => acts.push(Act::Try("world", open.before)),
             _ => {}
         }
         if out || page == Page::Main { self.shut() } else { self.turn(Page::Main, now) }
@@ -396,7 +387,6 @@ impl Deck {
             Page::Main => format!("What do you need, {you}?"),
             Page::Themes => "Which light?".into(),
             Page::Companions => "Who works with you?".into(),
-            Page::Worlds => "Where do you want to be?".into(),
             Page::Switches => "How do you like it?".into(),
             Page::Videos => "What do we watch?".into(),
         };
@@ -582,13 +572,6 @@ mod tests {
         assert_eq!(press(&mut deck, &[b"\x1b[B", b"\r"]), [Act::Try("theme", "ember"), Act::Keep("theme", "ember")]);
         deck.show(Page::Companions, 1_000);
         assert_eq!(press(&mut deck, &[b"\x1b[A", b"\x03"]), [Act::Try("avatar", "bunny"), Act::Try("avatar", "armor")]);
-        assert!(!deck.is_open());
-        // The suit goes on while you look at the rooms, and off again when you leave without one.
-        deck.show(Page::Worlds, 1_000);
-        assert_eq!(press(&mut deck, &[b"\x1b[B", b"\x1b"]), [Act::Try("world", "orbit"), Act::Try("world", NO_WORLD)]);
-        deck.world = "castle".into();
-        deck.show(Page::Worlds, 1_000);
-        assert_eq!(press(&mut deck, &[b"\x1b[B", b"\r"]), [Act::Try("world", NO_WORLD), Act::Keep("world", NO_WORLD)]);
         assert!(!deck.is_open());
         // A switch stays open, so you can try the next one.
         deck.show(Page::Switches, 1_000);
