@@ -1,16 +1,18 @@
 //! Moonstone: a calm, fast face for the Codex CLI. Codex itself runs unchanged underneath.
 
+mod about;
 mod answers;
 mod app;
+mod areas;
 mod atlas;
 mod avatar;
 mod board;
+mod chart;
 mod chats;
 mod chess;
 mod color;
 mod config;
 mod deck;
-mod glass;
 mod grid;
 mod hud;
 mod ink;
@@ -32,6 +34,7 @@ mod screen;
 mod session;
 mod setup;
 mod sidebar;
+mod sides;
 mod skin;
 mod slash;
 mod sound;
@@ -115,6 +118,9 @@ fn show_settings() {
         println!("{:<12} {state}  \x1b[2m{}\x1b[0m", switch.name, switch.about);
     }
     println!("{:<12} {}    \x1b[2mhow well your opponent plays chess, from 1 to {}\x1b[0m", "chess_level", config.level + 1, chess::LEVELS.len());
+    for ((name, _), width) in sides::SIDES.iter().zip(config.widths) {
+        println!("{name:<12} {width}    \x1b[2mcolumns of this side, 0 is the normal width. You can also drag its edge\x1b[0m");
+    }
     println!("\nChange one with: moonstone set sound on");
 }
 
@@ -133,6 +139,13 @@ fn change_setting(name: &str, value: &str) -> i32 {
             return 2;
         }
         return save(name, value, &format!("Your opponent plays at level {value} of {most} now"));
+    }
+    if let Some((_, least)) = sides::SIDES.iter().find(|side| side.0 == name) {
+        if !value.parse().is_ok_and(|width: usize| width == 0 || (*least..=400).contains(&width)) {
+            eprintln!("Use at least {least} columns, or 0 for the normal width: moonstone set {name} {least}");
+            return 2;
+        }
+        return save(name, value, &if value == "0" { format!("{name} is the normal one now") } else { format!("{name} is {value} columns now") });
     }
     let Some(switch) = config::SWITCHES.iter().find(|switch| switch.name == name) else {
         eprintln!("There is no setting called {name}. See them all with: moonstone settings");

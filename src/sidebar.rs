@@ -26,7 +26,7 @@ const KEYS: [(&str, &str); 12] = [
     ("Ctrl+K", "a menu with everything"),
     ("/steps", "every step in full"),
     ("/chess", "play while Codex works"),
-    ("/map", "your files as a graph"),
+    ("/map", "your project at a glance"),
     ("/notes", "write and draw"),
     ("/chats", "your earlier chats"),
     ("/panel", "hide or show this side"),
@@ -121,7 +121,7 @@ pub struct Sidebar {
     going: Option<Step>,
     turn: Option<i64>,
     /// When it was opened.
-    since: Option<i64>,
+    pub since: Option<i64>,
     /// How long the last turn took, and when it ended.
     took: Option<i64>,
     ended: i64,
@@ -233,7 +233,7 @@ impl Sidebar {
             y += tall + 1;
         } else if !is_new && let Some(avatar) = scene.blocks {
             for art in avatar.draw(theme, motion, 1.0) {
-                put(from + (wide - art.len()) / 2, y, &art);
+                put(from + wide.saturating_sub(art.len()) / 2, y, &art);
                 y += 1;
             }
             y += 1;
@@ -292,7 +292,7 @@ impl Sidebar {
         if let Some((at, room)) = keys_at {
             for (i, (key, about)) in KEYS.iter().enumerate().take(room) {
                 put(from, at + i, &words(key, Cell::default().fg(palette.menu)));
-                put(from + NAME, at + i, &words(about, quiet));
+                put(from + NAME, at + i, &cut(&words(about, quiet), wide - NAME, quiet));
             }
         }
         if let Some((at, count)) = steps_at {

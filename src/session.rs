@@ -134,7 +134,7 @@ pub struct Turn {
     pub steps: Vec<Step>,
     pub going: Vec<Going>,
     size: usize,
-    is_done: bool,
+    pub is_done: bool,
     /// The letters of everything Codex said, one line for each time.
     said: String,
 }
@@ -244,12 +244,12 @@ fn duration(value: &Value) -> Option<Duration> {
     Some(Duration::new(value["secs"].as_u64()?, value["nanos"].as_u64()?.min(999_999_999) as u32))
 }
 
-fn numbered(text: &str, is_new: bool) -> Vec<Row> {
+pub fn numbered(text: &str, is_new: bool) -> Vec<Row> {
     text.lines().take(MOST_LINES).enumerate().map(|(i, line)| Row { old: (!is_new).then_some(i + 1), new: is_new.then_some(i + 1), text: clean(line) }).collect()
 }
 
 /// The rows of `@@ -1,3 +1,4 @@` and what follows.
-fn changed(diff: &str) -> Vec<Row> {
+pub fn changed(diff: &str) -> Vec<Row> {
     let (mut old, mut new, mut rows) = (0, 0, Vec::new());
     for line in diff.lines().take(MOST_LINES) {
         let Some(sign) = line.chars().next() else { continue };

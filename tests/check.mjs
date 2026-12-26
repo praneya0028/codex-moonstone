@@ -59,12 +59,17 @@ recap_2026_seen = true
 }
 
 // With STEPS=1 every step is shown in full. With PANEL=1 and CHATS=1 our window is wider, so Codex gets the same columns next to our sides.
+// With WIDE=1 somebody has dragged both sides to another width.
 const sides = (cols, rows) => {
   const right = process.env.PANEL && cols >= 150 && rows >= 28 ? 40 : 0
-  return [process.env.CHATS && rows >= 16 && cols >= 136 + right ? 36 : 0, right]
+  const left = process.env.CHATS && rows >= 16 && cols >= 136 + right ? 36 : 0
+  if (!process.env.WIDE) return [left, right]
+  const fit = (normal, own, least, other) => normal && Math.max(least, Math.min(own, cols - 78 - other))
+  const wide = fit(right, 60, 32, fit(left, 50, 28, 32))
+  return [fit(left, 50, 28, wide), wide]
 }
 function around(cols, rows) {
-  for (let all = cols; all < cols + 90; all++) if (all - sides(all, rows)[0] - sides(all, rows)[1] === cols) return all
+  for (let all = cols; all < cols + 120; all++) if (all - sides(all, rows)[0] - sides(all, rows)[1] === cols) return all
   return cols
 }
 
@@ -74,7 +79,7 @@ async function drive({ home, work, port, log, group }, command, isOurs = false) 
   // Never the real microphone, editor or settings.
   Object.assign(env, { CODEX_HOME: home, XDG_CONFIG_HOME: home, MOCK_KEY: 'x', TERM: 'xterm-256color', COLORTERM: 'truecolor', MOONSTONE_AUDIO_FILE: '/dev/null', EDITOR: path.join(root, 'editor.sh'), VISUAL: path.join(root, 'editor.sh') })
   fs.mkdirSync(path.join(home, 'moonstone'), { recursive: true })
-  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `panel = ${Boolean(process.env.PANEL)}\nchats = ${Boolean(process.env.CHATS)}\nsteps = ${Boolean(process.env.STEPS)}\n`)
+  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `panel = ${Boolean(process.env.PANEL)}\nchats = ${Boolean(process.env.CHATS)}\nsteps = ${Boolean(process.env.STEPS)}\n${process.env.WIDE ? 'chats_width = 50\npanel_width = 60\n' : ''}`)
   if (process.env.PICTURES) Object.assign(env, { TERM_PROGRAM: 'Orca', ORCA_IMAGE_PROTOCOL: 'kitty' })
   let [cols, rows] = [110, 44]
   const all = () => isOurs ? around(cols, rows) : cols

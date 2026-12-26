@@ -74,6 +74,11 @@ impl Mouse {
         self.button == 0 && self.down
     }
 
+    /// It moves with the left button held.
+    pub fn is_drag(&self) -> bool {
+        self.button & !28 == 32 && self.down
+    }
+
     pub fn is_right_down(&self) -> bool {
         self.button == 2 && self.down
     }

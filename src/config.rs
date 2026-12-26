@@ -11,6 +11,7 @@ use crate::chess::LEVELS;
 use crate::color::THEMES;
 use crate::launch::home;
 use crate::persona::first_name;
+use crate::sides::{SIDES, Widths};
 
 pub struct Switch {
     pub name: &'static str,
@@ -77,6 +78,8 @@ pub struct Config {
     pub speaker: String,
     /// How well your opponent plays chess, from 0 on.
     pub level: usize,
+    /// How wide you have made the sides.
+    pub widths: Widths,
     on: [bool; SWITCHES.len()],
 }
 
@@ -104,6 +107,7 @@ impl Config {
             you: first_name(),
             speaker: "Daniel".into(),
             level: 2,
+            widths: [0; 3],
             on: SWITCHES.map(|switch| switch.normal),
         };
         for line in lines() {
@@ -114,6 +118,10 @@ impl Config {
                 Some(("you", value)) => config.you = value.into(),
                 Some(("speaker", value)) => config.speaker = value.into(),
                 Some(("chess_level", value)) => config.level = value.parse().unwrap_or(3usize).clamp(1, LEVELS.len()) - 1,
+                Some((name, value)) if SIDES.iter().any(|side| side.0 == name) => {
+                    let at = SIDES.iter().position(|side| side.0 == name).unwrap_or(0);
+                    config.widths[at] = value.parse().unwrap_or(0);
+                }
                 Some((name, value)) => {
                     // Its first name.
                     let name = if name == "cockpit" { "panel" } else { name };

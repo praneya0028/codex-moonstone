@@ -1,4 +1,4 @@
-//! Reads a project for the map: its files, which of them need which, and the tables of its database. It only reads, all of it happens on
+//! Reads a project for the map: its files, what they are for, which of them need which, and the tables of its database. It only reads, all of it happens on
 //! your computer, and no model is asked.
 
 use std::collections::{BTreeMap, HashMap};
@@ -7,17 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::about;
+use crate::session::clean;
+
 const MOST_FILES: usize = 6000;
 const LARGEST: u64 = 400_000;
 /// Reading ends here. What is not read by then is on the map without its lines.
 const LONGEST: Duration = Duration::from_secs(6);
-const GROUPS: usize = 18;
-const MOST_GROUPS: usize = 26;
-pub const DATABASE: &str = "database";
-/// Folders with only a few files share one group.
-pub const REST: &str = "everything else";
-/// In a project as small as this every file has a place of its own.
-const SMALL: usize = 60;
+/// Folders whose README is read.
+const MOST_READMES: usize = 300;
 
 const LANGUAGES: [(&str, &[&str]); 20] = [
     ("TypeScript", &["ts", "tsx", "mts", "cts"]),
@@ -45,43 +43,36 @@ const LANGUAGES: [(&str, &[&str]); 20] = [
 const FOREIGN: [&str; 14] =
     ["node_modules", "dist", "build", "target", "vendor", "Pods", "__pycache__", "coverage", "venv", "site-packages", "DerivedData", "bower_components", "out", "generated"];
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Node {
     /// The path from the top of the project, or the name of a table.
     pub name: String,
-    pub group: usize,
-    /// How many others need it.
-    pub used: u32,
     pub is_table: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Group {
-    pub name: String,
-    /// The most needed first.
-    pub nodes: Vec<usize>,
-    /// Other groups with how many threads lead there, the thickest first.
-    pub uses: Vec<(usize, u32)>,
-    pub used_by: Vec<(usize, u32)>,
+    pub lines: usize,
+    /// What it is for, or what is inside.
+    pub about: String,
+    /// Somebody has written that sentence there.
+    pub is_told: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Atlas {
+    pub top: PathBuf,
     pub name: String,
     pub nodes: Vec<Node>,
-    pub groups: Vec<Group>,
     /// Who needs whom.
     pub links: Vec<(usize, usize)>,
+    /// The same by file, both ways.
+    pub needs: Vec<Vec<usize>>,
+    pub needed_by: Vec<Vec<usize>>,
+    /// What the README of a folder says about it. The project itself has no name in here.
+    pub told: HashMap<String, String>,
     /// Lines of code by language, the most first.
     pub languages: Vec<(&'static str, usize)>,
     pub lines: usize,
-    pub files: usize,
-    pub tables: usize,
-    /// Every group is one file.
-    pub is_small: bool,
 }
 
-fn language(path: &str) -> Option<&'static str> {
+pub fn language(path: &str) -> Option<&'static str> {
     let ending = path.rsplit('/').next()?.rsplit_once('.')?.1;
     LANGUAGES.iter().find(|(_, endings)| endings.contains(&ending)).map(|(name, _)| *name)
 }
@@ -90,12 +81,16 @@ fn is_own(path: &str) -> bool {
     !path.split('/').any(|part| FOREIGN.contains(&part) || (part.starts_with('.') && part.len() > 1)) && !path.contains(".min.") && !path.ends_with(".d.ts")
 }
 
+/// Asks git without touching anything: it takes no lock that Codex could need, and starts no other program.
+pub fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut command = Command::new("git");
+    command.arg("--literal-pathspecs").arg("-C").arg(folder).args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]).args(args);
+    let out = command.env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 /// All files of the project from its top, without those that git ignores.
 fn list(folder: &Path) -> Result<(PathBuf, Vec<String>), &'static str> {
-    let git = |folder: &Path, args: &[&str]| {
-        let out = Command::new("git").arg("-C").arg(folder).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        out.status.success().then_some(out.stdout)
-    };
     if let Some(top) = git(folder, &["rev-parse", "--show-toplevel"]) {
         let top = PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches('\n').to_string());
         let files = git(&top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).ok_or("git cannot list the files here")?;
@@ -130,8 +125,9 @@ fn list(folder: &Path) -> Result<(PathBuf, Vec<String>), &'static str> {
 pub fn read(folder: &Path) -> Result<Atlas, &'static str> {
     let (top, all) = list(folder)?;
     // A name with something else than letters in it could press keys later.
-    let all: Vec<String> = all.into_iter().filter(|path| !path.contains(char::is_control)).collect();
+    let all: Vec<String> = all.into_iter().filter(|path| clean(path) == *path).collect();
     let packages = packages(&top, &all);
+    let told = readmes(&top, &all);
     let mut files: Vec<String> = all.into_iter().filter(|path| is_own(path) && language(path).is_some()).collect();
     if files.is_empty() {
         return Err("There is no code in this folder yet");
@@ -139,8 +135,10 @@ pub fn read(folder: &Path) -> Result<Atlas, &'static str> {
     files.truncate(MOST_FILES);
     let started = Instant::now();
     let index = Index::new(&files, packages);
-    let mut atlas =
-        Atlas { name: top.file_name().unwrap_or_default().to_string_lossy().replace(char::is_control, ""), files: files.len(), is_small: files.len() <= SMALL, ..Atlas::default() };
+    let name = clean(&top.file_name().unwrap_or_default().to_string_lossy());
+    let nodes = files.iter().map(|path| Node { name: path.clone(), ..Node::default() }).collect();
+    let mut atlas = Atlas { name, nodes, told, top, ..Atlas::default() };
+    let top = atlas.top.clone();
     let mut lines: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut tables: Vec<(String, usize, Vec<String>)> = Vec::new();
     for (i, path) in files.iter().enumerate() {
@@ -152,7 +150,12 @@ pub fn read(folder: &Path) -> Result<Atlas, &'static str> {
         let Ok(bytes) = fs::read(&file) else { continue };
         let text = String::from_utf8_lossy(&bytes);
         let language = language(path).unwrap_or_default();
-        *lines.entry(language).or_default() += text.lines().count();
+        let count = text.lines().count();
+        *lines.entry(language).or_default() += count;
+        let told = about::comment(&text, language);
+        let node = &mut atlas.nodes[i];
+        (node.lines, node.is_told) = (count, told.is_some());
+        node.about = told.or_else(|| about::names(&text, language)).unwrap_or_default();
         let mut wanted: Vec<usize> = needs(&text, language).iter().filter_map(|need| index.find(i, need, language)).filter(|other| *other != i).collect();
         wanted.sort_unstable();
         wanted.dedup();
@@ -163,89 +166,37 @@ pub fn read(folder: &Path) -> Result<Atlas, &'static str> {
             }
         }
     }
-    let (names, group_of) = if files.len() <= SMALL { (files.clone(), (0..files.len()).collect()) } else { groups(&files) };
-    atlas.nodes = files.iter().zip(&group_of).map(|(path, group)| Node { name: path.clone(), group: *group, used: 0, is_table: false }).collect();
-    atlas.groups = names.into_iter().map(|name| Group { name, ..Group::default() }).collect();
-    if !tables.is_empty() {
-        atlas.tables = tables.len();
-        let (first, group) = (atlas.nodes.len(), atlas.groups.len());
-        atlas.groups.push(Group { name: DATABASE.into(), ..Group::default() });
-        atlas.nodes.extend(tables.iter().map(|table| Node { name: table.0.clone(), group, used: 0, is_table: true }));
-        for (i, (_, file, others)) in tables.iter().enumerate() {
-            atlas.links.push((*file, first + i));
-            let others = others.iter().filter_map(|other| tables.iter().position(|table| table.0 == *other)).filter(|other| *other != i);
-            atlas.links.extend(others.map(|other| (first + i, first + other)));
-        }
+    let first = atlas.nodes.len();
+    atlas.nodes.extend(tables.iter().map(|table| Node { name: table.0.clone(), is_table: true, ..Node::default() }));
+    for (i, (_, file, others)) in tables.iter().enumerate() {
+        atlas.links.push((*file, first + i));
+        let others = others.iter().filter_map(|other| tables.iter().position(|table| table.0 == *other)).filter(|other| *other != i);
+        atlas.links.extend(others.map(|other| (first + i, first + other)));
     }
-    atlas.count();
+    (atlas.needs, atlas.needed_by) = (vec![Vec::new(); atlas.nodes.len()], vec![Vec::new(); atlas.nodes.len()]);
+    for &(from, to) in &atlas.links {
+        atlas.needs[from].push(to);
+        atlas.needed_by[to].push(from);
+    }
     atlas.languages = lines.into_iter().filter(|(_, count)| *count > 0).collect();
     atlas.languages.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     atlas.lines = atlas.languages.iter().map(|(_, count)| count).sum();
     Ok(atlas)
 }
 
-impl Atlas {
-    fn count(&mut self) {
-        for &(_, to) in &self.links {
-            self.nodes[to].used += 1;
-        }
-        let mut between: HashMap<(usize, usize), u32> = HashMap::new();
-        for &(from, to) in &self.links {
-            let pair = (self.nodes[from].group, self.nodes[to].group);
-            if pair.0 != pair.1 {
-                *between.entry(pair).or_default() += 1;
-            }
-        }
-        for (i, node) in self.nodes.iter().enumerate() {
-            self.groups[node.group].nodes.push(i);
-        }
-        for ((from, to), count) in between {
-            self.groups[from].uses.push((to, count));
-            self.groups[to].used_by.push((from, count));
-        }
-        for group in &mut self.groups {
-            group.nodes.sort_by_key(|&i| (std::cmp::Reverse(self.nodes[i].used), i));
-            group.uses.sort_by_key(|&(other, count)| (std::cmp::Reverse(count), other));
-            group.used_by.sort_by_key(|&(other, count)| (std::cmp::Reverse(count), other));
-        }
-    }
-}
-
-/// Folders that are worth a place of their own: the largest one is opened until there are enough.
-fn groups(files: &[String]) -> (Vec<String>, Vec<usize>) {
-    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::from([(String::new(), (0..files.len()).collect())]);
-    let mut done: Vec<String> = Vec::new();
-    // One that holds a large part of the project is opened even then. The smallest ones share a place in the end.
-    while found.len() < GROUPS * 4 {
-        let enough = if found.len() < GROUPS { (files.len() / 16).max(5) } else { files.len() / 7 };
-        let Some(name) = found.iter().filter(|(name, inside)| inside.len() > enough && !done.contains(name)).max_by_key(|(_, inside)| inside.len()).map(|(name, _)| name.clone())
-        else {
-            break;
-        };
-        let inside = found.remove(&name).unwrap_or_default();
-        let start = if name.is_empty() { 0 } else { name.len() + 1 };
-        for i in inside {
-            // A file directly in the folder stays with the folder.
-            let below = files[i][start..].split_once('/').map(|(part, _)| if name.is_empty() { part.to_string() } else { format!("{name}/{part}") });
-            found.entry(below.unwrap_or_else(|| name.clone())).or_default().push(i);
-        }
-        done.push(name);
-    }
-    let mut parts: Vec<(String, Vec<usize>)> = found.into_iter().collect();
-    parts.sort_by_key(|(_, inside)| std::cmp::Reverse(inside.len()));
-    if parts.len() > MOST_GROUPS {
-        let rest: Vec<usize> = parts.split_off(MOST_GROUPS - 1).into_iter().flat_map(|part| part.1).collect();
-        parts.push((REST.into(), rest));
-    }
-    let mut group_of = vec![0; files.len()];
-    for (i, (_, inside)) in parts.iter().enumerate() {
-        inside.iter().for_each(|&file| group_of[file] = i);
-    }
-    (parts.into_iter().map(|(name, _)| if name.is_empty() { "top level".into() } else { name }).collect(), group_of)
+/// What the READMEs in the project say about their folders.
+fn readmes(top: &Path, all: &[String]) -> HashMap<String, String> {
+    let is_readme = |path: &&String| path.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("readme.md")) && is_own(path);
+    let read = |path: &String| {
+        let file = top.join(path);
+        let words = about::readme(&is_plain(&file).then(|| fs::read_to_string(file).ok()).flatten()?)?;
+        Some((path.rsplit_once('/').map_or(String::new(), |(folder, _)| folder.to_string()), words))
+    };
+    all.iter().filter(is_readme).take(MOST_READMES).filter_map(read).collect()
 }
 
 /// Pipes, links to somewhere else and very large files are not opened.
-fn is_plain(file: &Path) -> bool {
+pub fn is_plain(file: &Path) -> bool {
     fs::symlink_metadata(file).is_ok_and(|about| about.is_file() && about.len() <= LARGEST)
 }
 
@@ -280,7 +231,7 @@ struct Index<'a> {
     packages: Vec<(String, String)>,
 }
 
-fn stem(path: &str) -> &str {
+pub fn stem(path: &str) -> &str {
     let name = path.rfind('/').map_or(0, |at| at + 1);
     path[name..].find('.').filter(|at| *at > 0).map_or(path, |at| &path[..name + at])
 }
@@ -592,7 +543,7 @@ mod tests {
                 ("src/pages/home.tsx", "src/app.tsx"),
             ]
         );
-        assert_eq!((atlas.files, atlas.languages[0].0), (6, "TypeScript"));
+        assert_eq!((atlas.nodes.len(), atlas.languages[0].0), (6, "TypeScript"));
     }
 
     #[test]
@@ -640,7 +591,7 @@ mod tests {
         tables.sort_unstable();
         assert_eq!(tables, ["Author", "Post", "Shop", "bills", "carts", "items", "orders", "users"]);
         assert!(links(&atlas).contains(&("orders", "users")) && links(&atlas).contains(&("Post", "Author")));
-        assert_eq!(atlas.groups.last().unwrap().name, DATABASE);
+        assert_eq!(crate::areas::areas(&atlas, "").iter().filter(|area| area.title == crate::areas::DATABASE).count(), 1);
     }
 
     #[test]
@@ -650,12 +601,16 @@ mod tests {
     }
 
     #[test]
-    fn makes_groups_of_a_good_size() {
-        let files: Vec<String> = (0..900).map(|i| format!("src/{}/{}/file{i}.ts", ["app", "lib", "ui", "api"][i % 4], i % 9)).chain(["main.ts".into()]).collect();
-        let (names, group_of) = groups(&files);
-        assert!((8..=MOST_GROUPS).contains(&names.len()), "{names:?}");
-        assert!(group_of.iter().all(|group| *group < names.len()) && names.iter().any(|name| name == "top level" || name == "everything else"));
-        assert_eq!(groups(&["a.rs".into()]).0, ["top level"]);
+    fn knows_what_files_are_for() {
+        let atlas = project(&[
+            ("README.md", "# Shop\n\nSells plants online. Yes."),
+            ("ui/readme.md", "All the buttons we have."),
+            ("ui/a.ts", "// Draws one button\n"),
+            ("b.ts", "export const b = 1"),
+        ]);
+        assert_eq!((atlas.told[""].as_str(), atlas.told["ui"].as_str()), ("Sells plants online", "All the buttons we have"));
+        let about = |name: &str| atlas.nodes.iter().find(|node| node.name == name).map(|node| (node.about.as_str(), node.is_told)).unwrap();
+        assert_eq!((about("ui/a.ts"), about("b.ts")), (("Draws one button", true), ("b", false)));
     }
 
     #[test]

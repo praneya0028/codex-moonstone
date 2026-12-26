@@ -15,6 +15,7 @@ use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
 use crate::sidebar;
+use crate::sides::{self, SIDES, Side};
 use crate::skin::{CHATS, CHESS, Door, ELSEWHERE, MAP, NOTES, PANEL, PLAY, STEPS, SUIT, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
@@ -40,6 +41,9 @@ const SPLIT_MS: i64 = 20;
 const ASK_MS: i64 = 1500;
 const WAITED_MS: i64 = 1500;
 const STOPPED_MS: i64 = 3000;
+/// Two clicks on an edge within this time give a side its normal width.
+const TWICE_MS: i64 = 400;
+const IN_FLIGHT_MS: i64 = 30;
 /// F13, as terminals with the newer keyboard protocol send it.
 const NO_KEY: &[u8] = b"\x1b[57376u";
 /// Ctrl+/, with which Codex goes from the main chat to the side chat and back.
@@ -111,6 +115,16 @@ struct App {
     noted: paste::Reader,
     /// You were writing when a question came, so keys are held back until you pause.
     was_writing: bool,
+    /// The side whose edge you hold, the width you had chosen for it before, and how many columns beside the edge you took it.
+    held: Option<(Side, usize, usize)>,
+    /// The edge you took last, and when.
+    taken: Option<(Side, i64)>,
+    /// A side has one column more than it needs.
+    is_nudged: bool,
+    /// The columns that Codex has been given, and when.
+    given: (usize, i64),
+    /// The first column and the width of Codex when it drew last, and how many frames it had finished then.
+    drawn: (usize, usize, u64),
 }
 
 /// Runs Codex under the look and returns its exit code.
@@ -119,7 +133,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     let size = pty::size();
     let signals = pty::signals()?;
     let is_inline = args.iter().any(|arg| arg == "--no-alt-screen");
-    let (left, panel) = if look && !is_inline { sides(config, size) } else { (0, 0) };
+    let (left, panel) = if look && !is_inline { sides(config, size, false) } else { (0, 0) };
     let child = pty::spawn(program, args, narrow(size, left + panel))?;
     let raw = Raw::new()?;
     let mut skin = Skin::new(size.ws_col as usize, size.ws_row as usize, &config.theme);
@@ -128,13 +142,14 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.pictures.cell = cell_size(size);
     skin.painter.motion.still = !config.is_on("motion");
     skin.painter.zen = config.is_on("zen");
-    (skin.work.is_on, skin.map.still) = (config.is_on("steps"), !config.is_on("motion"));
+    skin.work.is_on = config.is_on("steps");
     skin.painter.avatar = Some(Avatar::named(&config.avatar));
     skin.stage.name = Avatar::named(&config.avatar).name;
     skin.painter.pictures = look && stage::is_supported();
     skin.painter.hud = config.is_on("hud");
     skin.folder = launch::folder(args);
     skin.chats.folder = skin.folder.to_string_lossy().into();
+    skin.chats.keep_in(config::path().map(|file| file.with_file_name("order.json")));
     skin.has_voice = config.is_on("voice") && helper.is_some();
     (skin.name, skin.you) = (config.name.clone(), config.you.clone());
     (skin.deck.theme, skin.deck.avatar, skin.deck.on) = (config.theme.clone(), config.avatar.clone(), config.switches());
@@ -176,6 +191,11 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         probe: Probe::default(),
         noted: paste::Reader::default(),
         was_writing: false,
+        held: None,
+        taken: None,
+        is_nudged: false,
+        given: (size.ws_col as usize - left - panel, 0),
+        drawn: (left, size.ws_col as usize - left - panel, 0),
     };
     // Whatever fails in our own code, the session goes on. From then on it is Codex and nothing else.
     let code = loop {
@@ -240,6 +260,7 @@ impl App {
                 self.probe_due(),
                 self.chats_due(),
                 self.skin.notes.due(),
+                self.map_due(),
             ]
             .into_iter()
             .flatten()
@@ -399,6 +420,14 @@ impl App {
             }
             if self.is_for_deck(key, time) {
                 return self.repaint(time);
+            }
+            let kept;
+            if let Some(left) = self.for_edges(key, time) {
+                if left.is_empty() {
+                    return;
+                }
+                kept = left;
+                key = &kept;
             }
             if let Some(left) = self.for_chats(key, time) {
                 self.repaint(time);
@@ -772,6 +801,73 @@ impl App {
         }
     }
 
+    /// The edge of a side follows the mouse, and two clicks give the side its normal width again. Returns what was not meant for it, or
+    /// nothing when none of it was.
+    fn for_edges(&mut self, key: &[u8], time: i64) -> Option<Vec<u8>> {
+        let is_there = self.skin.enabled && self.skin.screen.alternate && !self.skin.screen.away && !self.skin.pictures.is_open();
+        if !is_there || find(&[&self.tail[..], key].concat(), paste::START).is_some() {
+            return None;
+        }
+        let (mut others, mut is_taken) = (Vec::new(), false);
+        let old = self.skin.edge;
+        for part in keys::parts(key) {
+            let Some(mouse) = keys::mouse(part) else {
+                others.extend_from_slice(part);
+                continue;
+            };
+            let near = self.skin.edge_at(mouse.x);
+            match (self.held, near) {
+                (Some((side, _, beside)), _) if mouse.is_drag() => {
+                    let other = if side == Side::Chats { self.skin.panel } else { self.skin.left };
+                    let x = if side == Side::Chats { mouse.x + beside } else { mouse.x.saturating_sub(beside) };
+                    self.config.widths[side as usize] = sides::width_at(self.skin.screen.grid.cols, side, x, other) - self.nudge(side);
+                }
+                (None, Some(side)) if mouse.is_left_down() => {
+                    let edge = if side == Side::Chats { self.skin.left - 1 } else { self.skin.screen.grid.cols - self.skin.panel };
+                    self.held = Some((side, self.config.widths[side as usize], edge.abs_diff(mouse.x)));
+                    if self.taken.take_if(|(last, at)| *last == side && time - *at < TWICE_MS).is_some() {
+                        self.config.widths[side as usize] = 0;
+                    } else {
+                        self.taken = Some((side, time));
+                    }
+                }
+                (Some(_), _) => {
+                    self.let_go();
+                    if !mouse.is_left_up() {
+                        others.extend_from_slice(part);
+                    }
+                }
+                _ => {
+                    others.extend_from_slice(part);
+                    self.skin.edge = near;
+                    continue;
+                }
+            }
+            self.skin.edge = self.held.map(|held| held.0).or(near);
+            is_taken = true;
+        }
+        if is_taken {
+            self.fit();
+        }
+        if self.skin.edge != old {
+            self.repaint(time);
+        }
+        is_taken.then_some(others)
+    }
+
+    /// The next tab begins with the same width.
+    fn let_go(&mut self) {
+        let Some((side, before, _)) = self.held.take() else { return };
+        self.fit();
+        let is = if side == Side::Chats { self.skin.left } else { self.skin.panel } - self.nudge(side);
+        let width = &mut self.config.widths[side as usize];
+        if *width != before {
+            // Not where the mouse was, but how wide the side has become.
+            *width = if *width == 0 { 0 } else { is };
+            let _ = config::set(SIDES[side as usize].0, &width.to_string());
+        }
+    }
+
     /// What you do on the left side. Returns what was not meant for it, or nothing when none of it was.
     fn for_chats(&mut self, key: &[u8], time: i64) -> Option<Vec<u8>> {
         if self.skin.left == 0 || !self.skin.enabled || self.skin.screen.away || self.skin.pictures.is_open() {
@@ -818,6 +914,16 @@ impl App {
         (self.skin.left > 0 && (self.here != Some(false) || !self.skin.chats.is_read)).then(|| self.skin.chats.due())
     }
 
+    /// The column that this side has more than it needs.
+    fn nudge(&self, side: Side) -> usize {
+        usize::from(self.is_nudged && (side != Side::Chats || self.skin.panel == 0))
+    }
+
+    /// Nobody looks at the map while you are in another window.
+    fn map_due(&self) -> Option<i64> {
+        self.skin.map.due().filter(|_| self.here != Some(false))
+    }
+
     /// Codex waits for the place of its cursor, whatever else the keys do right now.
     fn places(&mut self, input: Vec<u8>) -> Vec<u8> {
         if self.skin.screen.places == 0 || self.pasting {
@@ -842,7 +948,7 @@ impl App {
         let on = self.config.flip(name);
         let painter = &mut self.skin.painter;
         match name {
-            "motion" => (painter.motion.still, self.skin.map.still) = (!on, !on),
+            "motion" => painter.motion.still = !on,
             "hud" => painter.hud = on,
             "zen" => {
                 painter.zen = on;
@@ -1047,6 +1153,10 @@ impl App {
     fn show(&mut self, bytes: &[u8], time: i64) {
         let mut out = Vec::with_capacity(bytes.len() * 2);
         self.skin.feed(bytes, time, &mut out);
+        // Right after a change it can still be a frame from before.
+        if self.skin.frames != self.drawn.2 && time - self.given.1 > IN_FLIGHT_MS {
+            self.drawn = (self.skin.left, self.given.0, self.skin.frames);
+        }
         self.hold_until = self.skin.held_until(time);
         self.print(&out);
         self.look(time);
@@ -1084,6 +1194,9 @@ impl App {
             self.repaint(time);
         }
         self.look_after_screen(time);
+        if self.map_due().is_some() {
+            self.skin.map.tick(time);
+        }
         if self.skin.notes.tick(time) {
             self.repaint(time);
         }
@@ -1185,13 +1298,10 @@ impl App {
     /// Without our look, or outside its own screen, Codex has the whole window: in an editor it has opened, for example.
     fn sides(&self, size: libc::winsize) -> (usize, usize) {
         let is_there = self.skin.enabled && !self.skin.screen.away && (self.skin.screen.alternate || self.skin.frames == 0);
-        let (mut left, mut panel) = if is_there { sides(&self.config, size) } else { (0, 0) };
-        if is_there && self.skin.board.is_on {
-            let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
-            panel = board::width(cols, rows);
-            left = if left > 0 { chats::width(cols, rows, panel) } else { 0 };
-        }
-        (if self.skin.is_strange { 0 } else { left }, panel)
+        let (left, panel) = if is_there { sides(&self.config, size, self.skin.board.is_on) } else { (0, 0) };
+        let left = if self.skin.is_strange { 0 } else { left };
+        let more = usize::from(self.is_nudged);
+        if panel > 0 { (left, panel + more) } else { (left + if left > 0 { more } else { 0 }, 0) }
     }
 
     fn fit(&mut self) {
@@ -1244,7 +1354,17 @@ impl App {
 
     /// Gives Codex the columns that the right side leaves.
     fn share(&mut self, size: libc::winsize) {
-        (self.skin.left, self.skin.panel) = self.sides(size);
+        let after = self.sides(size);
+        // Codex only draws again when it finds another width than the last time. Otherwise nothing would move it to its new place.
+        if after.0 != self.drawn.0 && self.drawn.1 == size.ws_col as usize - after.0 - after.1 {
+            self.is_nudged = !self.is_nudged;
+        }
+        let (left, panel) = self.sides(size);
+        if left != self.skin.left {
+            self.skin.moved_at = Some(self.skin.frames);
+        }
+        (self.skin.left, self.skin.panel) = (left, panel);
+        self.given = (size.ws_col as usize - left - panel, now());
         self.child.resize(narrow(size, self.skin.left + self.skin.panel));
     }
 
@@ -1303,13 +1423,14 @@ impl App {
 }
 
 /// Columns of the chats on the left and of the right side on the right.
-fn sides(config: &Config, size: libc::winsize) -> (usize, usize) {
-    let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
-    if config.is_on("zen") {
-        return (0, 0);
-    }
-    let panel = if config.is_on("panel") { sidebar::width(cols, rows) } else { 0 };
-    (if config.is_on("chats") { chats::width(cols, rows, panel) } else { 0 }, panel)
+fn sides(config: &Config, size: libc::winsize, has_board: bool) -> (usize, usize) {
+    let is_calm = config.is_on("zen");
+    let right = match () {
+        _ if has_board => Some(Side::Board),
+        _ if config.is_on("panel") && !is_calm => Some(Side::Panel),
+        _ => None,
+    };
+    sides::share((size.ws_col as usize, size.ws_row as usize), config.is_on("chats") && !is_calm, right, &config.widths)
 }
 
 /// The window as Codex sees it.

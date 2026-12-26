@@ -44,7 +44,7 @@ pub enum Act {
     Panel,
     /// Goes to the earlier chats.
     Chats,
-    /// Shows the project in 3D.
+    /// Shows the project at a glance.
     Map,
     /// Opens the sheet for this project.
     Notes,
@@ -94,7 +94,7 @@ const MAIN: [Row; 20] = [
     row("Right side", "hide it or show it", "/panel", Act::Panel),
     next("Steps", "everything Codex does, in full", "/steps", Act::Flip("steps")),
     row("Chess", "play while Codex works", "/chess", Act::Chess),
-    row("Map", "your files and who needs whom", "/map", Act::Map),
+    row("Map", "your project, its code and what changed", "/map", Act::Map),
     row("Notes", "write and draw next to your chat", "/notes", Act::Notes),
     next("Model", "which one, and how hard it thinks", "/model", Act::Command("/model")),
     row("Go back", "change an earlier message", "esc esc", Act::Rewind),

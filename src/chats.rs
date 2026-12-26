@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -23,6 +23,9 @@ const SHOWN: usize = 6;
 const LONGEST: usize = 40;
 const EVERY_MS: i64 = 3000;
 const PINNED: &str = "pinned";
+const CLICK: Duration = Duration::from_millis(250);
+/// It stands in front of the word that brings the order by time back.
+const ORDER: &str = "your own order · ";
 /// Older versions of Codex know fewer columns.
 const QUERIES: [&str; 2] = [
     "select id, coalesce(nullif(name,''), nullif(title,''), nullif(preview,''), first_user_message) as words, cwd, coalesce(git_origin_url,'') as origin, max(recency_at_ms, updated_at*1000) as at, is_pinned as pinned from threads where archived=0 and source not like '{%' and coalesce(thread_source,'')<>'tui_side_chat' order by at desc limit 400",
@@ -42,6 +45,8 @@ struct Chat {
     project: String,
     at: i64,
     pinned: bool,
+    /// Its place among the chats you have put in order, from 1 on.
+    place: usize,
 }
 
 /// What you have chosen.
@@ -63,12 +68,13 @@ enum Row<'a> {
 
 impl Row<'_> {
     fn is_choice(&self) -> bool {
-        self.pick().is_some()
+        !matches!(self.pick(), None | Some(Pick::Project(_)))
     }
 
     fn pick(&self) -> Option<Pick> {
         match self {
             Row::New => Some(Pick::New),
+            Row::Project(name) if *name != PINNED => Some(Pick::Project(name.to_string())),
             Row::Chat(chat) => Some(Pick::Chat(chat.id.clone())),
             Row::More(project, _) => Some(Pick::More(project.to_string())),
             _ => None,
@@ -82,6 +88,18 @@ enum Pick {
     New,
     Chat(String),
     More(String),
+    /// It can only be moved.
+    Project(String),
+    /// Everything goes back to the order in which it was used.
+    ByTime,
+}
+
+/// What you hold with the mouse.
+struct Held {
+    pick: Pick,
+    y: usize,
+    since: Instant,
+    has_moved: bool,
 }
 
 #[derive(Default)]
@@ -107,9 +125,101 @@ pub struct Chats {
     /// What you see: the row of the window, the row of the list and what a click there means, also when the list has just changed.
     spots: Vec<(usize, usize, Pick)>,
     pub since: Option<i64>,
+    held: Option<Held>,
+    /// Rows of the list that fit.
+    room: usize,
+    /// The order you have made: names of projects and ids of chats. What is not in it stands above, the newest first.
+    projects: Vec<String>,
+    placed: Vec<String>,
+    /// Where that order is kept.
+    file: Option<PathBuf>,
 }
 
 impl Chats {
+    /// Keeps the order you make in this file, and begins with what is in it.
+    pub fn keep_in(&mut self, file: Option<PathBuf>) {
+        self.file = file;
+        self.recall();
+    }
+
+    fn recall(&mut self) {
+        let Some(text) = self.file.as_ref().and_then(|file| std::fs::read_to_string(file).ok()) else { return };
+        let order: Value = serde_json::from_str(&text).unwrap_or_default();
+        let names = |name: &str| order[name].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(String::from)).collect();
+        (self.projects, self.placed) = (names("projects"), names("chats"));
+        self.arrange();
+    }
+
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        // Chats that are not in the list any more need no place.
+        let placed: Vec<&String> = self.placed.iter().filter(|id| self.list.iter().any(|chat| chat.id == **id)).collect();
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(file, serde_json::json!({ "projects": self.projects, "chats": placed }).to_string());
+    }
+
+    fn arrange(&mut self) {
+        for chat in &mut self.list {
+            chat.place = self.placed.iter().position(|id| *id == chat.id).map_or(0, |at| at + 1);
+        }
+    }
+
+    /// The held row follows the mouse, one neighbor after the other.
+    fn drag(&mut self, y: usize) {
+        if y < 3 {
+            self.first = self.first.saturating_sub(1);
+        } else if y >= 3 + self.room && self.first + self.room < self.rows().len() {
+            self.first += 1;
+        }
+        let Some(held) = &self.held else { return };
+        let pick = held.pick.clone();
+        let hand = self.first + y.clamp(3, 2 + self.room.max(1)) - 3;
+        while self.step(&pick, hand) {}
+    }
+
+    /// Changes places with a neighbor when the hand is already there.
+    fn step(&mut self, pick: &Pick, hand: usize) -> bool {
+        let rows = self.rows();
+        let Some(at) = rows.iter().position(|row| row.pick().as_ref() == Some(pick)) else { return false };
+        match rows[at] {
+            Row::Chat(chat) => {
+                let near = if hand > at {
+                    rows.get(at + 1)
+                } else if hand < at {
+                    rows.get(at - 1)
+                } else {
+                    None
+                };
+                let Some(Row::Chat(other)) = near else { return false };
+                let (id, other) = (chat.id.clone(), other.id.clone());
+                let group = |one: &&Chat| if chat.pinned { one.pinned } else { !one.pinned && one.project == chat.project };
+                let mut order: Vec<&Chat> = self.list.iter().filter(group).collect();
+                order.sort_by_key(|chat| chat.place);
+                let mut order: Vec<String> = order.into_iter().map(|chat| chat.id.clone()).collect();
+                swap(&mut order, &id, &other);
+                self.placed.retain(|id| !order.contains(id));
+                self.placed.extend(order);
+                self.arrange();
+            }
+            Row::Project(name) => {
+                let heads: Vec<(usize, &str)> = rows.iter().enumerate().filter_map(|(i, row)| if let Row::Project(name) = row { Some((i, *name)) } else { None }).collect();
+                let Some(own) = heads.iter().position(|head| head.0 == at) else { return false };
+                let end = |i: usize| heads.get(i + 1).map_or(rows.len() + 1, |head| head.0);
+                let below = heads.get(own + 1).filter(|_| hand >= at + end(own + 1) - end(own));
+                let above = own.checked_sub(1).map(|i| &heads[i]).filter(|head| hand <= head.0 && head.1 != PINNED);
+                let Some(other) = below.or(above) else { return false };
+                let (name, other) = (name.to_string(), other.1.to_string());
+                let mut order: Vec<String> = heads.iter().map(|head| head.1.to_string()).filter(|name| name != PINNED).collect();
+                swap(&mut order, &name, &other);
+                self.projects = order;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The keyboard goes there.
     pub fn focus(&mut self) {
         self.is_focused = true;
@@ -118,7 +228,7 @@ impl Chats {
     }
 
     pub fn leave(&mut self) {
-        self.is_focused = false;
+        (self.is_focused, self.held) = (false, None);
         self.words.clear();
     }
 
@@ -151,6 +261,7 @@ impl Chats {
                     }
                     let chosen = self.spots.iter().find(|spot| spot.1 == self.at).map(|spot| spot.2.clone());
                     (self.list, self.failed, self.is_read, is_new) = (list, false, true, true);
+                    self.arrange();
                     // What you have chosen stays chosen, wherever it stands now.
                     let place = self.rows().iter().position(|row| row.pick() == chosen);
                     match place.filter(|_| !is_first && chosen.is_some()) {
@@ -193,14 +304,19 @@ impl Chats {
         }
         // Where you are comes first, then what you used last.
         let here = self.list.iter().find(|chat| chat.folder == self.folder).map_or_else(|| project(&self.folder, ""), |chat| chat.project.clone());
-        projects.sort_by_key(|project| *project != here);
+        projects.sort_by_key(|project| match self.projects.iter().position(|name| name == project) {
+            Some(at) => at + 2,
+            None => usize::from(*project != here),
+        });
         projects.insert(0, PINNED);
         let mut rows = if words.is_empty() { vec![Row::New] } else { Vec::new() };
         for project in projects {
-            let chats: Vec<&Chat> = self.list.iter().filter(|chat| if project == PINNED { chat.pinned } else { !chat.pinned && chat.project == project }).filter(fits).collect();
+            let mut chats: Vec<&Chat> =
+                self.list.iter().filter(|chat| if project == PINNED { chat.pinned } else { !chat.pinned && chat.project == project }).filter(fits).collect();
             if chats.is_empty() {
                 continue;
             }
+            chats.sort_by_key(|chat| chat.place);
             let shown = if !words.is_empty() || project == PINNED || chats.len() <= SHOWN + 1 || self.whole.iter().any(|whole| whole == project) { chats.len() } else { SHOWN };
             rows.extend([Row::Gap, Row::Project(project)]);
             rows.extend(chats[..shown].iter().map(|chat| Row::Chat(chat)));
@@ -214,6 +330,31 @@ impl Chats {
     /// Keys and clicks. Returns whether they were for it, and what to do.
     pub fn handle(&mut self, part: &[u8], left: usize) -> (bool, Option<Go>) {
         if let Some(mouse) = keys::mouse(part) {
+            if let Some(held) = &mut self.held {
+                if mouse.is_drag() {
+                    // A quick click can slip into the next row.
+                    held.has_moved |= held.y.abs_diff(mouse.y) > 1 || held.y != mouse.y && held.since.elapsed() > CLICK;
+                    // In a list you have searched there are gaps between neighbors.
+                    if held.has_moved && self.words.is_empty() {
+                        self.drag(mouse.y);
+                    }
+                    return (true, None);
+                }
+                let held = self.held.take();
+                if mouse.is_left_up() {
+                    return match held {
+                        Some(Held { has_moved: true, .. }) => {
+                            self.save();
+                            (true, None)
+                        }
+                        Some(Held { pick: pick @ Pick::Chat(_), .. }) => (true, self.go(pick)),
+                        _ => {
+                            self.focus();
+                            (true, None)
+                        }
+                    };
+                }
+            }
             if mouse.x >= left {
                 return (false, None);
             }
@@ -221,6 +362,12 @@ impl Chats {
                 self.first = if up { self.first.saturating_sub(3) } else { (self.first + 3).min(self.rows().len().saturating_sub(3)) };
             } else if mouse.is_left_down() {
                 match self.spots.iter().find(|spot| spot.0 == mouse.y).map(|spot| spot.2.clone()) {
+                    // Whether you open it or move it shows when you let go.
+                    Some(pick @ (Pick::Chat(_) | Pick::Project(_))) => {
+                        self.recall();
+                        self.held = Some(Held { pick, y: mouse.y, since: Instant::now(), has_moved: false });
+                    }
+                    Some(Pick::ByTime) if mouse.x < 2 + ORDER.chars().count() => self.focus(),
                     Some(pick) => return (true, self.go(pick)),
                     None => self.focus(),
                 }
@@ -278,6 +425,13 @@ impl Chats {
                 self.whole.push(project);
                 return None;
             }
+            Pick::ByTime => {
+                (self.projects, self.placed) = (Vec::new(), Vec::new());
+                self.arrange();
+                self.save();
+                return None;
+            }
+            Pick::Project(_) => return None,
         };
         self.leave();
         self.opened = if let Go::Open(id) = &go { Some(id.clone()) } else { None };
@@ -309,6 +463,7 @@ impl Chats {
         put(to - 1, 1, &[quiet.with('×')]);
 
         let room = tall - 5;
+        self.room = room;
         // What you choose with the keys is always in view.
         if self.is_focused && !(self.first..self.first + room).contains(&self.at) {
             self.first = self.at.saturating_sub(room / 2);
@@ -319,8 +474,17 @@ impl Chats {
         for (i, row) in list.iter().enumerate().skip(first).take(room) {
             let y = 3 + i - first;
             spots.extend(row.pick().map(|pick| (y, i, pick)));
-            let is_chosen = self.is_focused && i == self.at;
-            let mark = |ch: char| if is_chosen { Cell::of('❯').fg(palette.menu).at(BOLD) } else { Cell::of(ch).fg(palette.menu) };
+            let is_held = self.held.as_ref().is_some_and(|held| held.has_moved && row.pick().as_ref() == Some(&held.pick));
+            let is_chosen = self.is_focused && i == self.at && self.held.is_none();
+            let mark = |ch: char| {
+                if is_held {
+                    Cell::of('↕').fg(palette.menu).at(BOLD)
+                } else if is_chosen {
+                    Cell::of('❯').fg(palette.menu).at(BOLD)
+                } else {
+                    Cell::of(ch).fg(palette.menu)
+                }
+            };
             match row {
                 Row::Gap => {}
                 Row::New => {
@@ -328,7 +492,8 @@ impl Chats {
                     put(from + 2, y, &words("New chat", Cell::default().fg(palette.menu)));
                 }
                 Row::Project(name) => {
-                    let name = cut(&words(&name.to_uppercase(), quiet), to - from - 4, quiet);
+                    let style = if is_held { Cell::default().fg(palette.menu).at(BOLD) } else { quiet };
+                    let name = cut(&words(&name.to_uppercase(), style), to - from - 4, quiet);
                     put(from, y, &name);
                     put(from + name.len() + 1, y, &line(from + name.len() + 1));
                 }
@@ -336,7 +501,7 @@ impl Chats {
                     let is_open = self.opened.as_ref() == Some(&chat.id);
                     let age = words(&age(now - chat.at), quiet);
                     put(from, y, &[mark(if is_open { '●' } else { ' ' })]);
-                    let style = if is_open || is_chosen { plain.at(BOLD) } else { plain };
+                    let style = if is_open || is_chosen || is_held { plain.at(BOLD) } else { plain };
                     put(from + 2, y, &cut(&words(&chat.title, style), to - from - 3 - age.len(), quiet));
                     put(to - age.len(), y, &age);
                 }
@@ -364,10 +529,21 @@ impl Chats {
             put(from, tall - 1, &words("↑↓ choose · Enter · Esc back", quiet));
         } else {
             put(from, tall - 1, &words("/chats hides this side", quiet));
+            if !(self.projects.is_empty() && self.placed.is_empty()) {
+                put(from, tall - 2, &words(ORDER, quiet));
+                put(from + ORDER.chars().count(), tall - 2, &words("reset", Cell::default().fg(palette.menu)));
+                spots.push((tall - 2, usize::MAX, Pick::ByTime));
+            }
         }
         self.spots = spots;
         let since = *self.since.get_or_insert(motion.now);
         crate::sidebar::build_up(canvas, theme, motion, since, 0..left);
+    }
+}
+
+fn swap(order: &mut [String], a: &str, b: &str) {
+    if let (Some(a), Some(b)) = (order.iter().position(|name| name == a), order.iter().position(|name| name == b)) {
+        order.swap(a, b);
     }
 }
 
@@ -428,6 +604,7 @@ fn chats(text: &str) -> Vec<Chat> {
                 folder: folder.into(),
                 at: row["at"].as_i64().unwrap_or(0),
                 pinned: row["pinned"].as_i64() == Some(1),
+                place: 0,
             })
         })
         .collect()
@@ -505,7 +682,8 @@ mod tests {
         (chats.coming, chats.asked_at) = (Some(coming), NOW);
         assert!(chats.follow(NOW));
         let click = format!("\x1b[<0;5;{}M", seen + 1);
-        assert_eq!(chats.handle(click.as_bytes(), WIDTH).1, Some(Go::Open("00000003-0000-7000-8000-000000000000".into())));
+        assert_eq!(chats.handle(click.as_bytes(), WIDTH), (true, None));
+        assert_eq!(chats.handle(click.replace('M', "m").as_bytes(), WIDTH).1, Some(Go::Open("00000003-0000-7000-8000-000000000000".into())));
         chats.focus();
         chats.at = chats.rows().iter().position(|row| row.pick() == Some(Pick::Chat("00000003-0000-7000-8000-000000000000".into()))).unwrap();
         see(&mut chats);
@@ -536,6 +714,67 @@ mod tests {
         }
         // Then every key is Codex's again.
         assert_eq!(chats.handle(b"\r", WIDTH), (false, None));
+    }
+
+    /// Takes the row with these words, moves the mouse to that row and lets go.
+    fn move_to(chats: &mut Chats, words: &str, to: usize) -> Vec<String> {
+        see(chats);
+        let row = |chats: &Chats, words: &str| {
+            3 + chats.rows().iter().position(|row| matches!(row, Row::Project(name) if *name == words) || matches!(row, Row::Chat(chat) if chat.title == words)).unwrap()
+        };
+        let from = row(chats, words);
+        assert_eq!(chats.handle(format!("\x1b[<0;5;{}M", from + 1).as_bytes(), WIDTH), (true, None));
+        let mut y = from;
+        while y != to {
+            y = if y < to { y + 1 } else { y - 1 };
+            assert_eq!(chats.handle(format!("\x1b[<32;200;{}M", y + 1).as_bytes(), WIDTH), (true, None));
+        }
+        assert_eq!(chats.handle(format!("\x1b[<0;200;{}m", y + 1).as_bytes(), WIDTH), (true, None));
+        see(chats);
+        shown(chats)
+    }
+
+    #[test]
+    fn stands_where_you_put_it() {
+        let file = std::env::temp_dir().join(format!("moonstone-order-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut chats = list();
+        chats.keep_in(Some(file.clone()));
+        // The second chat goes above the first one and stays in its project, however far you go.
+        assert_eq!(move_to(&mut chats, "Release notes", 0)[3..6], ["[site]", "Release notes", "Colors [31m of the 你好 page"]);
+        // The project you are in goes below the other one, but never above the pinned chats.
+        assert_eq!(move_to(&mut chats, "site", 30)[3..], ["[shop]", "Fix the header", "[site]", "Release notes", "Colors [31m of the 你好 page"]);
+        assert_eq!(move_to(&mut chats, "site", 0)[1..4], ["[pinned]", "Ideas", "[site]"]);
+        // Another tab knows it, and a new chat stands on top.
+        let mut other = list();
+        let new = Chat { id: "00000009-0000-7000-8000-000000000000".into(), title: "new".into(), ..other.list[2].clone() };
+        other.list.insert(0, new);
+        other.keep_in(Some(file.clone()));
+        assert_eq!(shown(&other)[3..7], ["[site]", "new", "Release notes", "Colors [31m of the 你好 page"]);
+        // And everything goes back by time.
+        let reset = chats.spots.last().unwrap().clone();
+        assert_eq!(reset.2, Pick::ByTime);
+        chats.handle(format!("\x1b[<0;5;{}M", reset.0 + 1).as_bytes(), WIDTH);
+        assert_ne!(shown(&chats), shown(&list()));
+        chats.leave();
+        see(&mut chats);
+        chats.handle(format!("\x1b[<0;21;{}M", reset.0 + 1).as_bytes(), WIDTH);
+        assert_eq!(shown(&chats), shown(&list()));
+        see(&mut chats);
+        assert!(chats.spots.iter().all(|spot| spot.2 != Pick::ByTime));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_shaky_click_is_a_click() {
+        let mut chats = list();
+        see(&mut chats);
+        let y = 1 + chats.spots.iter().find(|spot| spot.2 == Pick::Chat("00000003-0000-7000-8000-000000000000".into())).unwrap().0;
+        for key in [format!("\x1b[<0;5;{y}M"), format!("\x1b[<32;6;{}M", y + 1)] {
+            assert_eq!(chats.handle(key.as_bytes(), WIDTH), (true, None));
+        }
+        assert_eq!(chats.handle(format!("\x1b[<0;6;{}m", y + 1).as_bytes(), WIDTH).1, Some(Go::Open("00000003-0000-7000-8000-000000000000".into())));
+        assert_eq!(shown(&chats), shown(&list()));
     }
 
     #[test]

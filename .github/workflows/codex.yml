@@ -25,3 +25,4 @@ jobs:
       - run: PICTURES=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
       - run: PICTURES=1 STEPS=1 PANEL=1 CHATS=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
       - run: STEPS=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
+      - run: STEPS=1 PANEL=1 CHATS=1 WIDE=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh

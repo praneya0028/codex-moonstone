@@ -6,12 +6,11 @@ use crate::board::{self, Board};
 use crate::chats::{self, Chats};
 use crate::color::{Color, Theme};
 use crate::deck::Deck;
-use crate::glass::Layer;
 use crate::grid::*;
 use crate::hud;
 use crate::keys;
 use crate::line::Line;
-use crate::map::Map;
+use crate::map::{Map, Now};
 use crate::notes::Notes;
 use crate::paint::{Composer, Cursor, Frame, INPUT_COLUMN, MENU_ROWS, Painter};
 use crate::persona;
@@ -19,6 +18,7 @@ use crate::pictures::{Pictures, base64};
 use crate::player::Player;
 use crate::screen::{Placed, Screen};
 use crate::sidebar::{self, Gauge, Scene, Sidebar, State};
+use crate::sides::{self, Side};
 use crate::slash::Slash;
 use crate::stage::{self, Look, Stage, Wish};
 use crate::work::{Chat, Work};
@@ -68,7 +68,7 @@ pub const NOTES: &str = "/notes";
 const OWN: [(&str, &str); 9] = [
     (STEPS, "every step in full, or Codex's short rows"),
     (CHESS, "play while Codex works"),
-    (MAP, "your files as a graph"),
+    (MAP, "your project at a glance, its code and what changed"),
     (NOTES, "write and draw next to your chat"),
     (TALK, "speak with your assistant out loud"),
     (PLAY, "a video, right here with its sound"),
@@ -131,6 +131,10 @@ pub struct Skin {
     pub panel: usize,
     /// Columns of the chats on the left. Codex's first column stands behind them.
     pub left: usize,
+    /// Codex's frame count when it got another place. Until its next frame, its text still stands in the old one.
+    pub moved_at: Option<u64>,
+    /// The edge that you hold or point at.
+    pub edge: Option<Side>,
     pub chats: Chats,
     /// Codex uses a command that nobody moves to the right place. It gets its first column back.
     pub is_strange: bool,
@@ -140,9 +144,6 @@ pub struct Skin {
     pub slash: Slash,
     pub map: Map,
     pub notes: Notes,
-    layer: Layer,
-    /// The cells that were written since the last picture.
-    wiped: Vec<bool>,
     /// Nobody looks at this window.
     pub is_alone: bool,
     /// Codex has just closed one of our panels, because it has something to ask.
@@ -186,6 +187,8 @@ impl Skin {
             marks: Vec::new(),
             panel: 0,
             left: 0,
+            moved_at: None,
+            edge: None,
             chats: Chats::default(),
             is_strange: false,
             player: Player::default(),
@@ -194,8 +197,6 @@ impl Skin {
             slash: Slash::default(),
             map: Map::default(),
             notes: Notes::default(),
-            layer: Layer::default(),
-            wiped: Vec::new(),
             is_alone: false,
             interrupted: false,
             was_writing: false,
@@ -213,12 +214,10 @@ impl Skin {
         self.stage.doubt(true);
         self.pictures.again();
         self.player.again();
-        self.layer.is_doubted = true;
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.stage.doubt(true);
-        self.layer.is_doubted = true;
         self.screen.resize(cols, rows);
         self.shown = Grid::new(cols, rows);
         self.canvas = Grid::new(cols, rows);
@@ -438,7 +437,7 @@ impl Skin {
                 || self.pictures.is_moving(now)
                 || self.deck.is_moving(now)
                 || self.player.is_moving(now)
-                || !self.is_alone && (self.map.is_moving(now) || self.panel > 0 && self.board.is_moving(now)))
+                || !self.is_alone && (self.map.is_moving() || self.panel > 0 && self.board.is_moving(now)))
     }
 
     fn overlay(&mut self, now: i64, out: &mut Vec<u8>) {
@@ -448,7 +447,6 @@ impl Skin {
             self.work.rest();
             self.shut_panels();
             self.player.make_room(out);
-            self.layer.leave(out);
             return self.stage.clear(out);
         }
         if self.screen.cursor_saved {
@@ -461,7 +459,6 @@ impl Skin {
             self.shut_panels();
             self.painted.fill(false);
             self.stage.forget();
-            self.layer.forget();
             return self.hide_cursor(out);
         }
         // Codex's own output must always get through, so any fault in here only switches the look off.
@@ -470,10 +467,7 @@ impl Skin {
         let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.design(now);
             if self.map.is_open() && self.enabled {
-                self.chart(now);
-            } else if !self.layer.is_empty() {
-                let old = self.layer.leave(out);
-                self.pictures.left.extend(old.map(stage::place));
+                self.chart();
             }
             self.pictures.make_room(&self.screen, out);
             self.player.make_room(out);
@@ -495,40 +489,26 @@ impl Skin {
             if self.stage.place(&wishes, wished, &self.theme, self.pictures.cell, is_typing, out) {
                 self.painter.motion.follow_up();
             }
-            if self.painter.pictures {
-                self.layer.place(&self.wiped, out);
-            }
             self.hide_cursor(out);
         }));
         if painted.is_err() {
             out.truncate(start);
             self.stage.shown = shown;
             self.stage.clear(out);
-            self.layer.leave(out);
             self.enabled = false;
             self.composer = None;
         }
     }
 
     /// The map has the whole window.
-    fn chart(&mut self, now: i64) {
+    fn chart(&mut self) {
         let known = self.work.changes(&self.folder.to_string_lossy());
-        let changed = known.unwrap_or_else(|| self.sidebar.changes().into_iter().map(String::from).collect());
-        let shape = self.painter.shape as f32;
-        let drawing = self.map.paint(&mut self.canvas, &mut self.screen, &self.theme, shape, &changed, (now, self.layer.pace()));
-        if !self.map.is_open() {
-            return;
-        }
-        let size = (self.canvas.cols, self.canvas.rows);
-        self.painter.wishes.clear();
-        self.pictures.cover = Some((0, 0, size.0, size.1));
-        self.layer.paint_with(&self.theme);
-        if let Some(drawing) = drawing {
-            self.layer.take(&drawing, size, self.painter.pictures);
-        }
-        self.layer.look_through(&self.canvas);
-        if !self.painter.pictures {
-            self.layer.dot(&mut self.canvas, &mut self.screen, &self.theme);
+        let fresh = known.unwrap_or_else(|| self.sidebar.changes().into_iter().map(String::from).collect());
+        let now = Now { doing: self.work.doing(), is_busy: self.painter.motion.is_busy(), fresh: &fresh };
+        self.map.paint(&mut self.canvas, &mut self.screen, &self.theme, &now);
+        if self.map.is_open() {
+            self.painter.wishes.clear();
+            self.pictures.cover = Some((0, 0, self.canvas.cols, self.canvas.rows));
         }
     }
 
@@ -598,6 +578,7 @@ impl Skin {
             self.chats.since = None;
             self.chats.leave();
         }
+        self.show_edges();
         // In another theme the reactor is drawn again. Until then the one from before stays.
         if !self.painter.core_ready
             && let Some(old) = self.stage.shown[3]
@@ -795,8 +776,28 @@ impl Skin {
         let is_cross = |from: usize, to: usize| y <= 2 && (from..to).contains(&x);
         match () {
             _ if self.panel > 0 && sidebar::is_cross(self.canvas.cols, x, y) => Some(if self.board.is_on { Door::Board } else { Door::Panel }),
-            _ if self.left > 0 && is_cross(self.left - 7, self.left - 1) => Some(Door::Chats),
+            _ if self.left > 0 && is_cross(self.left - 7, self.left - 2) => Some(Door::Chats),
             _ => self.marks.iter().find(|(row, columns, _)| *row == y && columns.contains(&x)).map(|mark| mark.2),
+        }
+    }
+
+    /// The side whose edge is at this column.
+    pub fn edge_at(&self, x: usize) -> Option<Side> {
+        let right = if self.board.is_on { Side::Board } else { Side::Panel };
+        let sides = [(self.left, Side::Chats), (self.panel, right)];
+        sides.into_iter().find(|(wide, side)| *wide > 0 && sides::edge(self.canvas.cols, self.left, self.panel, *side).contains(&x)).map(|side| side.1)
+    }
+
+    fn show_edges(&mut self) {
+        let now = self.painter.motion.now;
+        let (left, right) = (self.chats.since, if self.board.is_on { self.board.since } else { self.sidebar.since });
+        // An edge is only there when its side has been drawn.
+        let edges = [(left, self.left.wrapping_sub(1), Side::Chats), (right, self.canvas.cols.wrapping_sub(self.panel), Side::Panel)];
+        for (since, x, side) in edges {
+            if since.is_some() && !sidebar::is_building(since, now) && x < self.canvas.cols {
+                let is_lit = self.edge.is_some_and(|edge| (edge == Side::Chats) == (side == Side::Chats));
+                sides::grip(&mut self.canvas, &self.theme, x, is_lit);
+            }
         }
     }
 
@@ -821,11 +822,13 @@ impl Skin {
             // You look at an earlier turn.
             steps.clear();
         }
-        self.sidebar.follow(steps, !self.is_scrolled || is_this, motion.since(), motion.now);
-        if is_new && !motion.is_busy() {
-            self.sidebar.forget();
-        } else {
-            self.sidebar.belongs(message, self.is_scrolled);
+        if self.moved_at.is_none_or(|frame| self.frames > frame) {
+            self.sidebar.follow(steps, !self.is_scrolled || is_this, motion.since(), motion.now);
+            if is_new && !motion.is_busy() {
+                self.sidebar.forget();
+            } else {
+                self.sidebar.belongs(message, self.is_scrolled);
+            }
         }
         if self.board.is_on {
             let around = board::Around {
@@ -840,13 +843,14 @@ impl Skin {
                 let version = self.board.version;
                 if self.stage.board.as_ref().is_none_or(|board| board.0 != version) {
                     let (wide, tall) = stage::cell_of(self.pictures.cell);
-                    let fine = (LARGEST_SQUARE / (tall * 3.0)).min(1.0);
+                    let fine = (LARGEST_SQUARE / (tall * area.3 as f64 / 8.0)).min(1.0);
                     let size = ((area.2 as f64 * wide * fine).round() as usize, (area.3 as f64 * tall * fine).round() as usize);
                     let picture = self.board.picture(size, self.painter.motion.now, self.painter.motion.still);
-                    self.stage.board = picture.map(|picture| (version, base64(&picture)));
+                    // While the pieces are drawn in another size, the picture from before fills the place.
+                    self.stage.board = picture.map(|picture| (version, base64(&picture))).or(self.stage.board.take());
                 }
-                // Until its pieces are drawn the board is made of letters.
-                if self.stage.board.is_some() {
+                // Until its pieces are drawn for the first time, the board is made of letters.
+                if let Some((version, _)) = self.stage.board {
                     self.painter.wishes.push(Wish { look: Look::Board(version), area });
                 }
             }
@@ -1266,7 +1270,6 @@ impl Skin {
         let mut left: Vec<Placed> = std::mem::take(&mut self.pictures.left);
         left.append(&mut self.screen.vanished);
         let mut wanted = vec![false; cols];
-        self.wiped.clear();
         for y in 0..rows {
             let row = y * cols;
             let mut inside = 0;
@@ -1288,7 +1291,6 @@ impl Skin {
                 }
                 *wanted = self.differs(row + x, x, cols, &mut inside) || ((stale || is_moved || left.iter().any(|placed| placed.covers(x, y))) && !source.has(LOCKED));
             }
-            self.wiped.extend(wanted.iter().zip(&self.screen.written[row..row + cols]).map(|(wanted, written)| *wanted || *written));
             for (touched, &(left, _, width, _)) in touched.iter_mut().zip(areas).filter(|(_, area)| (area.1..area.1 + area.3).contains(&y)) {
                 let (left, right) = (left.min(cols), cols.min(left + width));
                 *touched |= wanted[left..right].contains(&true) || self.screen.written[row + left..row + right].contains(&true);
@@ -1335,14 +1337,21 @@ impl Skin {
     /// `inside` counts the columns that still belong to the last wide character.
     fn differs(&mut self, i: usize, x: usize, cols: usize, inside: &mut usize) -> bool {
         let source = self.screen.grid.cells[i];
-        let reach = self.screen.reach(source);
         // At the right edge there is no room for a character that may be drawn wider than its cell.
-        if source.has(LOCKED) || (reach > source.width as usize && x + reach > cols) {
+        let stays = |k: usize| {
+            let source = self.screen.grid.cells[i + k];
+            let reach = self.screen.reach(source);
+            source.has(LOCKED) || (reach > source.width as usize && x + k + reach > cols)
+        };
+        if stays(0) {
             self.canvas.cells[i] = source;
         } else if *inside > 0 {
             self.canvas.cells[i] = self.canvas.cells[i - 1].half();
         } else if self.canvas.cells[i].width == 0 && source.width > 0 {
             // The first half is gone.
+            self.canvas.cells[i] = Cell::default().bg(self.canvas.cells[i].bg);
+        } else if (1..(self.canvas.cells[i].width as usize).min(cols - x)).any(stays) {
+            // The second half would be gone.
             self.canvas.cells[i] = Cell::default().bg(self.canvas.cells[i].bg);
         }
         let mut cell = self.canvas.cells[i];
@@ -1557,9 +1566,13 @@ mod tests {
             let (cols, rows) = if seed % 3 == 0 { (1 + dice.roll(30), 1 + dice.roll(8)) } else { (20 + dice.roll(120), 4 + dice.roll(50)) };
             let (cols, rows) = if is_wide { (130 + cols % 90, 24 + rows) } else { (cols, rows) };
             let mut skin = Skin::new(cols, rows, "");
-            let panel = |cols, rows| if is_wide { sidebar::width(cols, rows) } else { 0 };
-            let left = |cols, rows| if is_wide && seed % 2 == 1 { chats::width(cols, rows, panel(cols, rows)) } else { 0 };
-            (skin.left, skin.panel) = (left(cols, rows), panel(cols, rows));
+            // Every third session has sides that somebody has dragged.
+            let widths = if seed % 3 == 0 { [28 + seed as usize % 70, 32 + seed as usize % 90, 40 + seed as usize % 120] } else { [0; 3] };
+            let sides = |cols, rows, has_board| {
+                let right = if has_board { Side::Board } else { Side::Panel };
+                sides::share((cols, rows), is_wide && seed % 2 == 1, is_wide.then_some(right), &widths)
+            };
+            (skin.left, skin.panel) = sides(cols, rows, false);
             if seed % 4 > 0 {
                 skin.learn(DARK);
             }
@@ -1605,7 +1618,10 @@ mod tests {
                         if is_wide {
                             (wide, tall) = (wide + 120, tall + 20);
                         }
-                        (skin.left, skin.panel) = (if skin.is_strange { 0 } else { left(wide, tall) }, panel(wide, tall));
+                        (skin.left, skin.panel) = sides(wide, tall, skin.board.is_on);
+                        if skin.is_strange {
+                            skin.left = 0;
+                        }
                         skin.resize(wide, tall);
                         mirror.resize(wide, tall);
                         wide -= skin.left + skin.panel;
@@ -1629,8 +1645,14 @@ mod tests {
                         // The board has another width than the right side, as in the app.
                         if skin.board.is_on { skin.board.close() } else { skin.board.open() }
                     }
+                    27 if is_wide => skin.edge = [None, Some(Side::Chats), Some(Side::Board)][dice.roll(3)],
                     22..=26 if is_wide => drop(skin.board.click((skin.screen.grid.cols - dice.roll(56), dice.roll(40)), now)),
-                    8 if is_full => skin.map.show("/".into(), now),
+                    8 if is_full => skin.map = Map::example(1 + seed as usize % 90),
+                    28..=33 if is_full && skin.map.is_open() => {
+                        let press = ["\t", "\r", "\x1b[B", "f", "\x7f"][dice.roll(5)].to_string();
+                        let click = format!("\x1b[<{};{};{}M", [0, 35, 65][dice.roll(3)], 1 + dice.roll(200), 1 + dice.roll(50));
+                        drop(skin.map.handle(if dice.roll(2) == 0 { press } else { click }.as_bytes(), now));
+                    }
                     9 if is_full => skin.notes.show_blank(),
                     10 if is_full => drop((skin.map.handle(b"\x1b", now), skin.notes.handle(b"\x1b", now))),
                     11 if is_full => skin.come_back(),
@@ -1654,7 +1676,7 @@ mod tests {
                 seen = out.len();
                 // A terminal forgets the pictures of a screen that it leaves.
                 if !mirror.alternate {
-                    mirror.placed.retain(|id, _| !crate::stage::IDS.contains(id) && *id != crate::glass::ID);
+                    mirror.placed.retain(|id, _| !crate::stage::IDS.contains(id));
                 }
                 let settled = skin.screen.alternate && !skin.screen.in_frame && !skin.screen.cursor_saved && skin.screen.at_rest() && !skin.is_holding();
                 if settled && let Some(i) = first_difference(&skin, &mirror) {
@@ -1671,8 +1693,6 @@ mod tests {
                     assert_eq!(crate::stage::IDS.each_ref().map(ours), skin.stage.areas(), "seed {seed}: pictures at {wide}x{tall} after {piece:?}");
                     drawn += skin.stage.areas().iter().flatten().count();
                     full += usize::from(skin.work.is_shown());
-                    let map = mirror.placed.get(&crate::glass::ID).map(|placed| (placed.x, placed.y, placed.cols, placed.rows));
-                    assert_eq!(map, skin.layer.area(), "seed {seed}: the map at {wide}x{tall} after {piece:?}");
                 }
             }
             skin.flush(now, &mut out);

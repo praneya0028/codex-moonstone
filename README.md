@@ -2,7 +2,7 @@
 
 # Moonstone
 
-**Meet Rock (Jarvis style), your assistant for the OpenAI Codex CLI.**
+**Meet Rock, your assistant for the OpenAI Codex CLI.**
 
 See everything Codex does, step by step. Play chess while it works. Talk, draw and take notes next to your chat.<br>
 Underneath it is the real Codex, unchanged.
@@ -60,21 +60,22 @@ Type `/chess` and a board opens on the right side. Play against Rock while Codex
 - Five levels, take back, turn the board around. Every rule is in it, also castling, en passant and all kinds of draws
 - **It needs no internet and no tokens.** Your opponent is part of the program and thinks on your computer, in a thread that lets everything else go first
 
-It is only there when you ask for it. `/chess` again or the `×` closes it, and your game waits in this tab. It needs 118 columns and 25 rows. From 160 columns and 33 rows on it is larger.
+It is only there when you ask for it. `/chess` again or the `×` closes it, and your game waits in this tab. It needs 118 columns and 25 rows. From 160 columns and 33 rows on it is larger, and it grows further when you drag its edge.
 
-### The map: your project as a graph
+### The map: your project at a glance
 
 ![A project on the map](docs/map.png)
 
-Type `/map`. Every file is a dot, larger when many others need it. A line ties it to every file it needs, and every folder has its color.
+Type `/map`. On the left stand the parts of your project, each with a few plain words about what it is. Whoever uses others stands above, and what the others build on stands below, so you read it from top to bottom.
 
-- **Point at a dot** and only its neighbors stay lit. Click it and it stays that way, with a list of what it needs and who needs it
-- **The wheel zooms, dragging moves.** Type the name of a file and press enter to go there
-- **The database is there too:** tables from SQL, Drizzle, Prisma, Django, SQLAlchemy and Rails
-- **What Codex changes right now is orange**
-- **Enter writes a question for Codex** about exactly what you look at. You read it and send it yourself
+- **Point at a box** and its lines light up: green is what it uses, orange is who uses it. One sentence at the bottom says the same
+- **Click a box** and its files are on the right. "Look inside" gives you the same picture for that folder
+- **Click a file** and you read its code right there, or what has changed in it, like `/diff`, line by line. The names above the code lead to the files that use it
+- **What Codex does stays in sight.** The top line says what it is doing, and every box shows how many lines have changed
+- **Type to find** any file. `Tab` goes from box to box, `↑` `↓` and enter through the list, Esc one step back
+- **"Let Codex explain it" writes the question for you.** You read it and send it yourself
 
-The map asks no model and costs nothing. It reads the imports of TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C, C++, Ruby, PHP, Dart, Vue, Svelte and CSS. It follows what is written in the files, so what a framework connects by itself is not on it. In a very large project it shows the 1,400 files with the most connections. When you do nothing, nothing moves. It needs 70 columns and 20 rows.
+The map asks no model and costs nothing. The words come from your project itself: the README of a folder, the first comment of a file or the names inside. Only common folder names such as `components` or `hooks` have words of ours. It reads the imports of TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C, C++, Ruby, PHP, Dart, Vue, Svelte and CSS, and the tables of SQL, Drizzle, Prisma, Django, SQLAlchemy and Rails. It follows what is written in the files, so what a framework connects by itself is not on it. Nothing in it moves by itself. It needs 60 columns and 18 rows, and from 112 columns on both halves stand next to each other.
 
 ### Notes: write and draw
 
@@ -102,6 +103,8 @@ In a wide window the right side belongs to Rock. You always see what is going on
 
 **Type `/panel` and press enter to hide it or show it again.** A click on its `×` or on the mark at the input line does the same, and so does `Ctrl+\`, also while you write. Codex gets the whole width at once, and the next tab starts the way you left it. It needs 150 columns and 28 rows. In a smaller window Codex has all of it.
 
+**Drag the edge of a side to make it wider or narrower.** Codex follows while you drag and always keeps enough columns, and the next tab starts with the same widths. Two clicks on the edge bring the normal width back. The left side and the chess board work the same way.
+
 ### Your earlier chats, one click away
 
 ![Both sides open](docs/chats.png)
@@ -109,6 +112,7 @@ In a wide window the right side belongs to Rock. You always see what is going on
 Type `/chats` and your earlier chats stand on the left, grouped by project: the one you are in first, pinned chats on top, worktrees of a repository together. Click one and it opens right there, without a separate screen.
 
 - **The Codex app is included.** Both use the same list on your computer, so a chat from the app is here a moment later, and the other way round. Those without a project stand together under CODEX APP
+- **Put them in your order:** drag a chat up or down inside its project, or the name of a whole project. New chats still come on top, and `reset` at the bottom sorts everything by time again
 - **With the keyboard:** type to find, `↑` `↓`, enter. Esc brings you back to your text
 - A chat that is still at work goes on in the background when you switch. Then the Enter is yours
 - `/chats` again or the `×` closes it, and the next tab starts the way you left it
@@ -268,8 +272,8 @@ Everything works in every terminal with full color. Only the pictures need more:
 
 | Terminal | What you see |
 | --- | --- |
-| Orca, kitty, Ghostty, WezTerm | everything, with the chess pieces, the map, the reactor, the faces, thumbnails and video |
-| iTerm2, VS Code, Warp and others with full color | the same look, every step in full, both sides, menu, chess, map, notes and voice. The map is drawn with dots, the chess pieces with letters and Rock with blocks. The reactor, large pictures and video are left out |
+| Orca, kitty, Ghostty, WezTerm | everything, with the chess pieces, the reactor, the faces, thumbnails and video |
+| iTerm2, VS Code, Warp and others with full color | the same look, every step in full, both sides, menu, chess, map, notes and voice. The chess pieces are drawn with letters and Rock with blocks. The reactor, large pictures and video are left out |
 | tmux, Zellij, screen and SSH | the same, so nothing heavy has to travel |
 | without full color | plain Codex |
 
@@ -283,7 +287,7 @@ It is used every day in Orca. kitty, Ghostty and WezTerm get their pictures in t
 | `/talk`, typed in the box | starts a live conversation |
 | `/steps`, typed in the box | every step in full, or the short rows of Codex |
 | `/chess`, typed in the box | opens or closes the board |
-| `/map`, typed in the box | shows your project as a graph |
+| `/map`, typed in the box | shows your project at a glance, its code and what has changed |
 | `/notes`, typed in the box | opens your notes |
 | `/chats`, typed in the box | shows or hides your earlier chats on the left |
 | `/panel`, typed in the box | hides or shows the right side |
@@ -311,6 +315,7 @@ Change them in the menu and they work at once. They live in `~/.config/moonstone
 | `chess_level` | `3` | how well your opponent plays, from 1 to 5 |
 | `chats` | off | your earlier chats on the left of a wide window, `/chats` |
 | `panel` | on | the right side of a wide window, `/panel` |
+| `chats_width`, `panel_width`, `chess_width` | `0` | columns of the sides. You set them by dragging, and 0 is the normal width |
 | `hud` | on | the reactor, the track and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
 | `voice` | on | hold space to talk, and `/talk` |
@@ -339,6 +344,8 @@ All keys of Codex stay as they are. These are new:
 | click on a thumbnail | shows it large. `←` `→` next one, enter opens the file, Esc closes |
 | click on `×` | takes the picture out |
 | click on a step | opens or folds it |
+| drag the edge of a side | makes it wider or narrower. Two clicks bring the normal width back |
+| drag a chat or a project on the left side | puts it in another place |
 | wheel, Page Up, Page Down | go through the steps of all turns |
 
 ## How it works
@@ -379,7 +386,7 @@ Three rules keep it honest:
 - **It sends nothing.** There is no network code in it: no account, no tracking, no update check. Codex talks to its models as before.
 - **It does not read your Codex login.** `moonstone setup` is the only command that changes a file of Codex. It keeps a copy next to it, `config.toml.before-moonstone`.
 - **Your chats are only read.** For the steps in full Moonstone reads the session file of the chat you are in. To find it, it looks at the end of the files that Codex wrote to in the last seconds. With `/chats` open, it reads the list Codex keeps in `~/.codex` (name, folder, repository, time) with the `sqlite3` of your system, which cannot write there. Nothing of it leaves your computer.
-- **Your project is only read.** With `/map` open, Moonstone reads the code files of the folder, without those that git ignores, and keeps nothing. It reads no file larger than 400 KB and follows no links.
+- **Your project is only read.** With `/map` open, Moonstone reads the code files of the folder, without those that git ignores, and keeps nothing. It asks git what has changed every 2.5 seconds, in a way that takes no lock, so it never gets in the way of Codex. It reads no file larger than 400 KB and follows no links.
 - **Your notes are yours.** They stay in one folder that only you can open. They go to Codex or to the clipboard when you press the key for it.
 - **What the model gets is what Codex sends.** The tests compare the requests. What you ask Moonstone to do differently is different, of course: a picture is attached where Codex would type its path, a phone photo arrives as an upright JPEG, `wait_for_me` keeps a question open.
 - **Text on the screen cannot press keys.** Nothing that a model, a web page or a file prints makes Moonstone type, approve or open something. Only your keys, your clicks and your voice do.
@@ -432,7 +439,7 @@ tests/check.sh                 # everything
 tests/check.sh tools input     # some groups, see tests/steps
 PICTURES=1 tests/check.sh      # with the pictures on
 STEPS=1 tests/check.sh         # with every step in full
-PANEL=1 CHATS=1 tests/check.sh # with both sides open
+PANEL=1 CHATS=1 tests/check.sh # with both sides open, and with WIDE=1 in other widths
 ```
 
 It runs `codex` and `moonstone` with the same keys and compares every screen, every cursor and every request to the model. With the steps in full, everything below the last step has to be the same. A [workflow](.github/workflows/codex.yml) runs it with the newest Codex. You can run it after an update too. The end looks like this:
@@ -504,9 +511,10 @@ One small Rust program without a framework. Every file does one thing:
 | `src/session.rs`, `src/work.rs`, `src/ink.rs` | reads along in the session file, shows every step in full, and its colors |
 | `src/slash.rs` | our commands in the list for `/` |
 | `src/chess.rs`, `src/board.rs`, `src/pieces.rs` | the rules and the opponent, the board, and the pieces |
-| `src/atlas.rs`, `src/map.rs`, `src/glass.rs` | reads a project and shows it as a graph |
+| `src/atlas.rs`, `src/about.rs`, `src/areas.rs` | reads a project, finds words for its files and splits it into a few areas |
+| `src/chart.rs`, `src/map.rs` | puts the areas into boxes with lines, and shows code and changes |
 | `src/notes.rs` | writing, drawing, saving, handing over |
-| `src/chats.rs`, `src/sidebar.rs`, `src/deck.rs` | the left side, the right side and the menu |
+| `src/chats.rs`, `src/sidebar.rs`, `src/sides.rs`, `src/deck.rs` | the left side, the right side, how wide they are, and the menu |
 | `src/pictures.rs`, `src/paste.rs`, `src/player.rs` | attached pictures and video |
 | `src/voice.rs`, `src/voice/live.rs`, `voice/moonstone-voice.swift` | talking, and the live conversation |
 | `src/recall.rs`, `src/keys.rs`, `src/answers.rs` | old prompts, keys, answers of the terminal |

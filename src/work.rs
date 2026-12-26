@@ -167,23 +167,31 @@ fn clock(ms: i64) -> String {
     }
 }
 
-fn plural(count: usize, what: &str) -> String {
+pub fn plural(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// Draws rows of a fixed width.
-struct Pen<'a> {
+pub struct Pen<'a> {
     screen: &'a mut Screen,
     theme: &'a Theme,
-    wide: usize,
+    pub wide: usize,
 }
 
-impl Pen<'_> {
-    fn text(&mut self, text: &str, style: Cell) -> Vec<Cell> {
+impl<'a> Pen<'a> {
+    pub fn new(screen: &'a mut Screen, theme: &'a Theme, wide: usize) -> Pen<'a> {
+        Pen { screen, theme, wide }
+    }
+
+    pub fn theme(&self) -> &'a Theme {
+        self.theme
+    }
+
+    pub fn text(&mut self, text: &str, style: Cell) -> Vec<Cell> {
         self.screen.cells(text).into_iter().map(|cell| Cell { fg: style.fg, bg: style.bg, at: style.at, ..cell }).collect()
     }
 
-    fn parts(&mut self, parts: Vec<(&str, Cell)>) -> Vec<Cell> {
+    pub fn parts(&mut self, parts: Vec<(&str, Cell)>) -> Vec<Cell> {
         // The colors come after the letters, so a letter made of several signs is never torn apart.
         let all: String = parts.iter().map(|part| part.0).collect();
         let mut cells = self.screen.cells(&all);
@@ -268,7 +276,7 @@ impl Pen<'_> {
         }
     }
 
-    fn change(&mut self, file: &str, changed: &[Row], most: usize, is_open: bool, rows: &mut Vec<(Vec<Cell>, bool)>) {
+    pub fn change(&mut self, file: &str, changed: &[Row], most: usize, is_open: bool, rows: &mut Vec<(Vec<Cell>, bool)>) {
         let palette = self.theme.palette;
         let digits = changed.iter().flat_map(|row| [row.old, row.new]).flatten().max().unwrap_or(0).to_string().len();
         let fill = |color: Color, light: u32| if color.is_none() && self.theme.background.is_some() { Color::rgb(light) } else { color };
@@ -520,6 +528,11 @@ impl Work {
             }
         }
         Some(files)
+    }
+
+    /// What Codex does right now.
+    pub fn doing(&self) -> Option<&str> {
+        self.session.turns.last().filter(|turn| self.is_there() && !turn.is_done).and_then(|turn| turn.going.last()).map(|going| going.what.as_str())
     }
 
     /// Nothing to show right now.

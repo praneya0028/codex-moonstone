@@ -15,8 +15,12 @@ use crate::sidebar::build_up;
 
 type Area = (usize, usize, usize, usize);
 
-/// Columns and rows of a square, columns of the side, rows it needs, and columns that Codex keeps at least.
-const SIZES: [((usize, usize), usize, usize, usize); 2] = [((6, 3), 56, 33, 104), ((4, 2), 40, 25, 78)];
+/// Rows of a square, columns of the side and columns that Codex keeps at least, as long as you have not chosen a width.
+const SIZES: [(usize, usize, usize); 2] = [(3, 56, 104), (2, 40, 78)];
+/// Rows of the largest square. It is twice as many columns wide.
+const LARGEST: usize = 9;
+/// Columns and rows around the board.
+const AROUND: (usize, usize) = (8, 9);
 const FLIES_MS: i64 = 190;
 /// It never answers faster than this, so you see what it does.
 const THINKS_MS: i64 = 420;
@@ -52,7 +56,7 @@ pub struct Board {
     /// Your opponent waits with an answer until your own piece stands.
     ready: Option<Move>,
     flying: Option<(Move, i64)>,
-    since: Option<i64>,
+    pub since: Option<i64>,
     /// Where the squares are, and what can be clicked besides them.
     place: Option<(usize, usize, usize, usize)>,
     buttons: Vec<(Area, Button)>,
@@ -73,19 +77,20 @@ pub struct Around<'a> {
     pub has_pictures: bool,
 }
 
-fn size(cols: usize, rows: usize) -> Option<((usize, usize), usize)> {
-    SIZES.iter().find(|size| rows >= size.2 && cols >= size.1 + size.3).map(|size| (size.0, size.1))
+/// Rows of the largest square that fits in a side of this size.
+fn square(width: usize, rows: usize) -> Option<usize> {
+    (SIZES[SIZES.len() - 1].0..=LARGEST).rev().find(|tall| width >= tall * 16 + AROUND.0 && rows >= tall * 8 + AROUND.1)
 }
 
 /// Columns for the board in a window of this size.
 pub fn width(cols: usize, rows: usize) -> usize {
-    size(cols, rows).map_or(0, |size| size.1)
+    SIZES.iter().find(|size| rows >= size.0 * 8 + AROUND.1 && cols >= size.1 + size.2).map_or(0, |size| size.1)
 }
 
 /// The smallest window it fits in.
 pub fn least() -> (usize, usize) {
-    let ((_, _), wide, rows, keeps) = SIZES[SIZES.len() - 1];
-    (wide + keeps, rows)
+    let (tall, wide, keeps) = SIZES[SIZES.len() - 1];
+    (wide + keeps, tall * 8 + AROUND.1)
 }
 
 impl Board {
@@ -272,9 +277,12 @@ impl Board {
         if self.flying.is_some_and(|(_, since)| now - since < FLIES_MS + 60) {
             self.change();
         }
-        (self.place, _) = (None, self.buttons.clear());
+        let old = self.place.take();
+        self.buttons.clear();
         // For a moment the window can already have another size than what was planned for it.
-        let &((wide, tall), all, ..) = SIZES.iter().find(|size| left + size.1 == cols && rows >= size.2)?;
+        let all = cols - left;
+        let tall = square(all, rows)?;
+        let wide = tall * 2;
         let edge = theme.background.map_or(palette.rule, |back| back.mix(palette.rule, 0.6));
         for y in 0..rows {
             let middle = 1.0 - (y as f64 / rows as f64 - 0.35).abs() * 1.5;
@@ -306,6 +314,8 @@ impl Board {
             put(x, 1, "─", Cell::default().fg(palette.rule.mix(theme.glow(x as f64 / 50.0), near)));
         }
         put(at, 1, &label, Cell::default().fg(color).at(BOLD));
+        // The board stands in the middle of its side.
+        let from = from + (all - AROUND.0 - wide * 8) / 2;
 
         // In a low window everything moves together.
         let roomy = rows >= tall * 8 + 15;
@@ -367,7 +377,7 @@ impl Board {
             let number = (first + i) / 2 + 1;
             line += &if (first + i).is_multiple_of(2) { format!("{number}. {name} ") } else { format!("{name}  ") };
         }
-        while line.trim_end().chars().count() > to - from {
+        while line.trim_end().chars().count() > wide * 8 {
             line = line.split_once("  ").map_or(String::new(), |(_, rest)| rest.into());
         }
         put(from, y, line.trim_end(), quiet);
@@ -410,6 +420,9 @@ impl Board {
             }
         }
         self.place = Some((from, top, wide, tall));
+        if self.place != old {
+            self.change();
+        }
         let since = *self.since.get_or_insert(now);
         let head = build_up(canvas, theme, motion, since, left..cols);
         let is_there = motion.still || head >= bottom as f64;
