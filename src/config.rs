@@ -10,6 +10,7 @@ use crate::avatar::AVATARS;
 use crate::color::THEMES;
 use crate::launch::home;
 use crate::persona::first_name;
+use crate::world::PLACES;
 
 pub struct Switch {
     pub name: &'static str,
@@ -20,11 +21,18 @@ pub struct Switch {
     normal: bool,
 }
 
-pub const SWITCHES: [Switch; 10] = [
+pub const SWITCHES: [Switch; 11] = [
+    Switch {
+        name: "suit",
+        title: "Suit",
+        short: "a room around you",
+        about: "the whole window becomes a room with depth, seen through a visor. /suit puts it on and off",
+        normal: false,
+    },
     Switch { name: "voice", title: "Voice", short: "hold space, /talk", about: "hold space to talk", normal: true },
     Switch { name: "motion", title: "Motion", short: "everything that moves", about: "animations, fades and the light that follows your typing", normal: true },
     Switch {
-        name: "cockpit",
+        name: "panel",
         title: "Right side",
         short: "the right side of a wide window",
         about: "in a wide window: what goes on, every step, the changed files and your limits. /panel hides it",
@@ -63,6 +71,8 @@ pub const LONGEST_NAME: usize = 24;
 pub struct Config {
     pub theme: String,
     pub avatar: String,
+    /// The room you see in the suit.
+    pub world: String,
     /// What the assistant is called, what it calls you and the system voice it uses.
     pub name: String,
     pub you: String,
@@ -90,6 +100,7 @@ impl Config {
         let mut config = Config {
             theme: THEMES[0].name.into(),
             avatar: AVATARS[0].name.into(),
+            world: PLACES[0].name.into(),
             name: "Rock".into(),
             you: first_name(),
             speaker: "Daniel".into(),
@@ -99,10 +110,13 @@ impl Config {
             match entry(&line) {
                 Some(("theme", value)) => config.theme = value.into(),
                 Some(("avatar", value)) => config.avatar = value.into(),
+                Some(("world", value)) => config.world = value.into(),
                 Some(("name", value)) => config.name = value.into(),
                 Some(("you", value)) => config.you = value.into(),
                 Some(("speaker", value)) => config.speaker = value.into(),
                 Some((name, value)) => {
+                    // Its first name.
+                    let name = if name == "cockpit" { "panel" } else { name };
                     if let Some(i) = SWITCHES.iter().position(|switch| switch.name == name) {
                         config.on[i] = value == "true" || (value != "false" && SWITCHES[i].normal);
                     }
@@ -145,7 +159,7 @@ pub fn set(name: &str, value: &str) -> io::Result<()> {
     let file = path().ok_or(io::ErrorKind::NotFound)?;
     let mut lines = lines();
     let line = format!("{name} = {value}");
-    match lines.iter_mut().find(|line| entry(line).is_some_and(|(known, _)| known == name)) {
+    match lines.iter_mut().find(|line| entry(line).is_some_and(|(known, _)| known == name || (known == "cockpit" && name == "panel"))) {
         Some(old) => *old = line,
         None => lines.push(line),
     }

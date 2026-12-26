@@ -1,8 +1,10 @@
 //! Takes the terminal's answers to our own questions out of the input. Codex would read them as typed text. The colors look like
-//! `ESC ] 11 ; rgb:2424/2727/2e2e ESC \`, the place of the cursor like `ESC [ ? 12 ; 40 R`. They can arrive in pieces, between keys and in the
-//! middle of a paste.
+//! `ESC ] 11 ; rgb:2424/2727/2e2e ESC \`, the place of the cursor like `ESC [ ? 12 ; 40 R`, a window that shows pictures like
+//! `ESC _ G i=1837000001 ; OK ESC \`. They can arrive in pieces, between keys and in the middle of a paste.
 
 const HEAD: &[u8] = b"\x1b]1?;rgb:";
+/// Codex asks about pictures too, with other numbers.
+pub const SIGHT: &str = "\x1b_Gi=1837";
 /// So much of it could still be something you typed.
 const UNSURE: usize = 4;
 const ESCAPE_MS: i64 = 25;
@@ -14,6 +16,8 @@ pub struct Answers {
     pub expected: usize,
     /// We have asked where the cursor is.
     pub place: bool,
+    /// We have asked whether pictures are shown.
+    pub sight: bool,
     half: Vec<u8>,
     pub due: Option<i64>,
 }
@@ -22,8 +26,8 @@ impl Answers {
     /// Splits the input into what goes on to Codex and the whole answers in it. `codex` says that Codex is waiting for answers too.
     pub fn split(&mut self, input: &[u8], codex: bool, now: i64) -> (Vec<u8>, Vec<Vec<u8>>) {
         // An answer can come late, when nobody waits for it any more.
-        let is_late = input.windows(3).any(|part| part == b"\x1b[?");
-        if self.expected == 0 && !self.place && !codex && self.half.is_empty() && !is_late {
+        let is_late = input.windows(3).any(|part| part == b"\x1b[?" || part == b"\x1b_G");
+        if self.expected == 0 && !self.place && !self.sight && !codex && self.half.is_empty() && !is_late {
             return (input.into(), Vec::new());
         }
         let (mut rest, mut answers) = (Vec::with_capacity(input.len()), Vec::new());
@@ -39,7 +43,7 @@ impl Answers {
                 if byte == 7 || self.half.ends_with(b"\x1b\\") || (byte == b'R' && self.half[1] == b'[') {
                     answers.push(std::mem::take(&mut self.half));
                 }
-            } else if self.half.len() <= UNSURE || self.half[1] == b'[' {
+            } else if self.half.len() <= UNSURE || self.half[1] != b']' {
                 rest.append(&mut self.half);
                 if byte == 0x1b {
                     self.half.push(byte);
@@ -51,7 +55,7 @@ impl Answers {
                 rest.push(byte);
             }
         }
-        self.due = (!self.half.is_empty()).then_some(now + if self.half.len() == 1 { ESCAPE_MS } else { GIVE_UP_MS });
+        self.due = (!self.half.is_empty()).then_some(now + if self.half.len() <= 2 { ESCAPE_MS } else { GIVE_UP_MS });
         (rest, answers)
     }
 
@@ -61,6 +65,13 @@ impl Answers {
                 1 => true,
                 2 => byte == b'?',
                 _ => byte.is_ascii_digit() || matches!(byte, b';' | b'R'),
+            };
+        }
+        if self.half.get(1).unwrap_or(&byte) == &b'_' {
+            return match SIGHT.as_bytes().get(self.half.len()) {
+                Some(expected) => byte == *expected,
+                None if self.half.ends_with(b"\x1b") => byte == b'\\',
+                None => matches!(byte, b' '..=b'~' | 0x1b),
             };
         }
         match HEAD.get(self.half.len()) {
@@ -130,6 +141,28 @@ mod tests {
         // Codex's own question has another answer.
         let mut answers = Answers { place: true, ..Answers::default() };
         assert_eq!(answers.split(b"\x1b[12;40R", false, 0).0, b"\x1b[12;40R");
+    }
+
+    #[test]
+    fn a_window_that_shows_pictures_is_not_typed() {
+        let answer = format!("{SIGHT}000012;OK\x1b\\").into_bytes();
+        // The answer to Codex's own question has another number and goes on to it.
+        for typed in [&b"abc"[..], b"\x1b[A\x1b[<0;1;1M", b"\x1b_Gi=31;OK\x1b\\", "é 🙏".as_bytes()] {
+            for cut in 0..=typed.len() + answer.len() {
+                let input = [typed, &answer].concat();
+                let mut answers = Answers { sight: true, ..Answers::default() };
+                let (mut rest, mut found) = answers.split(&input[..cut], false, 0);
+                let (more, others) = answers.split(&input[cut..], false, 0);
+                rest.extend(more);
+                found.extend(others);
+                assert_eq!((rest.as_slice(), found), (typed, vec![answer.clone()]), "{cut}");
+            }
+        }
+        assert_eq!(Answers::default().split(&[b"a", &answer[..], b"b"].concat(), false, 0).0, b"ab");
+        // Alt and _ only waits a moment.
+        let mut answers = Answers { sight: true, ..Answers::default() };
+        assert_eq!(answers.split(b"\x1b_", false, 100).0, b"");
+        assert_eq!((answers.due, answers.give_up()), (Some(100 + ESCAPE_MS), b"\x1b_".to_vec()));
     }
 
     #[test]

@@ -4,10 +4,10 @@
 
 **Meet Rock (Jarvis style), your assistant for the OpenAI Codex CLI.**
 
-Your earlier chats on the left, a cockpit on the right, a face and a voice, pictures and video in the terminal.<br>
+Step inside your terminal. Fly through your project in 3D. Talk, draw and take notes next to your chat.<br>
 Underneath it is the real Codex, unchanged.
 
-[![Moonstone in 70 seconds](docs/moonstone.gif)](docs/moonstone.mp4)
+[![Moonstone in 100 seconds](docs/moonstone.gif)](docs/moonstone.mp4)
 
 [Watch the video with sound](docs/moonstone.mp4)
 
@@ -34,9 +34,53 @@ That is all. You need [Codex](https://github.com/openai/codex) (`npm install -g 
 
 ## What it can do
 
-### A cockpit next to your chat
+### The suit: step inside
 
-![The cockpit](docs/cockpit.png)
+![The workshop, on a new chat](docs/suit.png)
+
+Type `/suit` and press enter. The whole window becomes a room with depth, seen through a visor, and your chat floats in front of it.
+
+- **It moves with you.** Move the mouse and the room shifts, what is near more than what is far. A ring follows your hand, and a click sends a wave into the room
+- **It shows what is going on.** While Codex works you fly. When Codex needs you the visor turns amber. When it is done, light runs through the whole room
+- **It tells the truth.** The scale on the left is how full the context is, the one on the right the first other number of your status bar
+- **It stays out of the way.** The room is cut out around every word. It holds still while you type, comes to rest when nothing happens and stops when you are in another window
+
+![A conversation in the castle](docs/castle.png)
+
+Four rooms, in the menu under **Suit up**, each shown live while you go through the list: `workshop`, `orbit`, `hyperspace` and `castle`, a hall of candles where your mouse is a wand.
+
+**`/suit` again takes it off** and everything looks as before. It is off until you ask for it, and the next tab starts the way you left it. In a terminal without pictures the same rooms are drawn with dots.
+
+### The map: your project in 3D
+
+![A project on the map](docs/map.png)
+
+Type `/map`. Every folder is a cluster of stars, every file is a star, and light runs from whoever needs something to what it needs. In a small project every file has its own place and name.
+
+- **Turn it** by dragging or with the arrows, come closer with the wheel, click a cluster to go inside, or type the name of a file
+- **On the left** stand the languages, the files everybody needs, and for a folder what it needs and who needs it
+- **The database is there too:** tables from SQL, Drizzle, Prisma, Django, SQLAlchemy and Rails
+- **What Codex changes right now glows**
+- **Enter writes a question for Codex** about exactly the part you look at, with its main files. You read it and send it yourself
+
+The map asks no model and costs nothing. It reads the imports of TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C, C++, Ruby, PHP, Dart, Vue, Svelte and CSS. A project of 270,000 lines takes a quarter of a second. It follows what is written in the files, so what a framework connects by itself is not on it. It needs 70 columns and 20 rows.
+
+### Notes: write and draw
+
+![Notes next to a chat](docs/notes.png)
+
+Type `/notes` and a sheet opens next to your chat. Type on it, or **draw with the mouse**. The right button erases, `Ctrl+Z` takes back.
+
+- `Ctrl+A` adds the answer that is on the screen
+- `Ctrl+C` copies the sheet, `Ctrl+E` saves it as a file on your desktop
+- `Ctrl+T` puts it into the box of Codex. You send it yourself
+- `Tab` changes between the sheet of this project and one that is there everywhere
+
+A drawing is made of letters, so it comes along wherever you paste it. The sheets save themselves in `~/.config/moonstone/notes`, readable only for you. When two tabs write on the same sheet, nothing gets lost. It needs 80 columns and 14 rows.
+
+### Everything at a glance
+
+![The right side](docs/panel.png)
 
 In a wide window the right side belongs to Rock. You always see what is going on, also when the chat has scrolled on:
 
@@ -53,7 +97,7 @@ In a wide window the right side belongs to Rock. You always see what is going on
 
 Type `/chats` and your earlier chats stand on the left, grouped by project: the one you are in first, pinned chats on top, worktrees of a repository together. Click one and it opens right there, without a separate screen.
 
-- **The Codex app is included.** Both use the same list on your computer, so a chat from the app is here a moment later, and the other way round
+- **The Codex app is included.** Both use the same list on your computer, so a chat from the app is here a moment later, and the other way round. Those without a project stand together under CODEX APP
 - **With the keyboard:** type to find, `↑` `↓`, enter. Esc brings you back to your text
 - A chat that is still at work goes on in the background when you switch. Then the Enter is yours
 - `/chats` again or the `×` closes it, and the next tab starts the way you left it
@@ -66,6 +110,7 @@ It needs 136 columns, and 176 for both sides. In a narrower window the side you 
 
 Press `Ctrl+K` in an empty box, or `Cmd+K`, or click on Rock. A menu opens over your chat with everything you can do, in plain words. Type two letters and press enter.
 
+- The suit, the map and your notes
 - **A side chat** next to your chat, and back again with the same two keys. Rock goes where you are
 - Talk, play a video, hide the right side, model, go back, new chat, earlier chats, make room, rename, what changed, review, agents
 - Less common commands appear when you type them, like `/plan`, `/mcp` or `/status`
@@ -79,7 +124,7 @@ It uses Codex's own commands, so everything behaves as you know it. The command 
 
 ![The reactor on an empty chat](docs/start.png)
 
-It wakes up in a reactor with four real facts around it: the model, the branch or folder, the free memory and whether you can talk to it. With your first message it moves into the cockpit, or next to the title in a smaller window, and stays with you.
+It wakes up in a reactor with four real facts around it: the model, the branch or folder, the free memory and whether you can talk to it. With your first message it moves to the right side, or next to the title in a smaller window, and stays with you.
 
 Its small face is in the chat too. It thinks on the busy line, then it moves to the answer and speaks along while the words arrive. It opens its eyes wide when Codex needs a decision and smiles when the work is done. Its name is Rock. Yours can have another one:
 
@@ -210,8 +255,8 @@ Everything works in every terminal with full color. Only the pictures need more:
 
 | Terminal | What you see |
 | --- | --- |
-| Orca, kitty, Ghostty, WezTerm | everything, with the reactor, the faces, thumbnails and video |
-| iTerm2, VS Code, Warp and others with full color | the same look, cockpit, menu and voice. Rock is drawn with blocks and the reactor, large pictures and video are left out |
+| Orca, kitty, Ghostty, WezTerm | everything, with the suit in full light, the reactor, the faces, thumbnails and video |
+| iTerm2, VS Code, Warp and others with full color | the same look, both sides, menu, map, notes and voice. The suit and the map are drawn with dots and Rock with blocks. The reactor, large pictures and video are left out |
 | tmux, Zellij, screen and SSH | the same, so nothing heavy has to travel |
 | without full color | plain Codex |
 
@@ -223,8 +268,11 @@ It is used every day in Orca. kitty, Ghostty and WezTerm get their pictures in t
 | --- | --- |
 | `moonstone` | Codex with this look. All of Codex's own arguments work |
 | `/talk`, typed in the box | starts a live conversation |
+| `/suit`, typed in the box | puts the suit on or takes it off |
+| `/map`, typed in the box | shows your project in 3D |
+| `/notes`, typed in the box | opens your notes |
 | `/chats`, typed in the box | shows or hides your earlier chats on the left |
-| `/panel`, typed in the box | hides or shows the cockpit on the right |
+| `/panel`, typed in the box | hides or shows the right side |
 | `/deck`, typed in the box | opens the menu, like `Ctrl+K` |
 | `/play`, with or without a path | plays a video |
 | `moonstone setup` | adds the status bar and stops the jump at the end of a turn, `--undo` removes both |
@@ -245,8 +293,10 @@ Change them in the menu and they work at once. They live in `~/.config/moonstone
 | `name` | `Rock` | what your assistant is called |
 | `you` | your first name | what it calls you |
 | `speaker` | `Daniel` | the system voice it speaks with |
+| `suit` | off | a room behind your chat, `/suit` |
+| `world` | `workshop` | which one: `workshop`, `orbit`, `hyperspace` or `castle` |
 | `chats` | off | your earlier chats on the left of a wide window, `/chats` |
-| `cockpit` | on | the side panel of a wide window, `/panel` |
+| `panel` | on | the right side of a wide window, `/panel` |
 | `hud` | on | the reactor, the track and the live wave |
 | `motion` | on | animations. Off keeps the colors and stops everything that moves |
 | `voice` | on | hold space to talk, and `/talk` |
@@ -302,7 +352,7 @@ That is also why updates are safe. Moonstone contains no Codex code. If a new Co
 
 Three rules keep it honest:
 
-1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor, the track and the wave use empty space only and go away when text comes. The small face takes the place of the dot in front of an answer. New text needs up to half a second to settle, then it stands there exactly as Codex wrote it.
+1. **Words are never changed.** What the model writes, what tools print and what a permission question says stays exactly as it is. A label is only restyled when Codex's own styling proves that it is a label. The reactor, the track and the wave use empty space only and go away when text comes. The small face takes the place of the dot in front of an answer. The room of the suit is only where nothing else is. New text needs up to half a second to settle, then it stands there exactly as Codex wrote it.
 2. **Every key goes to Codex as it is.** The exceptions are the ones in the table above, what you do in a panel or on one of the sides and what you have switched on yourself.
 3. **If anything goes wrong inside Moonstone, its look switches off** and Codex carries on.
 
@@ -311,11 +361,13 @@ Three rules keep it honest:
 - **It sends nothing.** There is no network code in it: no account, no tracking, no update check. Codex talks to its models as before.
 - **It does not read your Codex login.** `moonstone setup` is the only command that changes a file of Codex. It keeps a copy next to it, `config.toml.before-moonstone`.
 - **Your chats are only read.** With `/chats` open, Moonstone reads the list Codex keeps in `~/.codex` (name, folder, repository, time) with the `sqlite3` of your system, which cannot write there. Nothing of it leaves your computer.
+- **Your project is only read.** With `/map` open, Moonstone reads the code files of the folder, without those that git ignores, and keeps nothing. It reads no file larger than 400 KB and follows no links.
+- **Your notes are yours.** They stay in one folder that only you can open. They go to Codex or to the clipboard when you press the key for it.
 - **What the model gets is what Codex sends.** The tests compare the requests. What you ask Moonstone to do differently is different, of course: a picture is attached where Codex would type its path, a phone photo arrives as an upright JPEG, `wait_for_me` keeps a question open.
 - **Text on the screen cannot press keys.** Nothing that a model, a web page or a file prints makes Moonstone type, approve or open something. Only your keys, your clicks and your voice do.
 - **Your name** comes from the account on your computer and stays there.
 - **Speech** is turned into text by the engines of macOS on your Mac. Moonstone saves nothing of it.
-- **A key meant for the menu never answers a question.** When Codex asks something, the menu closes, and for the next 0.7 seconds no key reaches it. While Codex works, the menu only types a command. The Enter is yours.
+- **A key meant for the menu, the map or your notes never answers a question.** When Codex asks something, they close, and for the next 0.7 seconds no key reaches it. When you were writing a note, keys are held back until you pause that long. While Codex works, the menu only types a command. The Enter is yours.
 - **Videos** are read by your own ffmpeg. It gets one local file, no network, and no playlist that could name others.
 - **The microphone** is only open while you hold space, or in a conversation while the red dot shows. It closes while Codex works, while the voice speaks, when a question opens, after 45 seconds without a word and when you go to another window, if your terminal tells (tmux only does with `focus-events on`). In a conversation what it hears is sent when you pause, so others in the room can be heard too. What Codex may do without asking is still what you have allowed it.
 - **Photos** that Codex cannot read are converted into `~/.cache/moonstone/pictures`, a folder only you can open. The ones older than a week are deleted the next time one is converted.
@@ -332,8 +384,9 @@ Measured on a Mac with Codex 0.180.0 in a window of 211 by 63:
 | from the start until you can type | about 100 ms | about 110 ms |
 | from a key to its letter | 4 to 7 ms | 4 to 7 ms |
 | the same while Codex works | 5 ms | 7 to 8 ms |
+| the same in the suit | | about 11 ms |
 
-It is one program of 1.4 megabytes and uses about 30 MB of memory. While nothing moves it only asks the terminal a few times a second whether the screen is still there. As long as you type the large pictures hold still, so a letter never waits behind one.
+It is one program of 1.6 megabytes and uses about 30 MB of memory, a little more in the suit. While Codex works the suit takes about a third of one processor core, the normal look a fifteenth. While nothing moves it only asks the terminal a few times a second whether the screen is still there. As long as you type the large pictures hold still, so a letter never waits behind one.
 
 ## Tests
 
@@ -345,7 +398,7 @@ Nothing here costs money. The tests talk to a fake model on your own computer an
 cargo test --release
 ```
 
-Two of them play random sessions, 1800 at a time: cut sequences, resizes, pictures, wide letters, in an order Codex would never use. A second terminal checks that nothing breaks and that nothing of Moonstone stays behind. For many more:
+Three of them play random sessions, 2000 at a time: cut sequences, resizes, pictures, wide letters, in an order Codex would never use. A second terminal checks that nothing breaks and that nothing of Moonstone stays behind. For many more:
 
 ```sh
 SEEDS=1500..50000 cargo test --release survives_anything
@@ -359,7 +412,8 @@ Case 43615 is known to fail: a Hindi letter group on the last column of the wind
 tests/check.sh                 # everything
 tests/check.sh tools input     # some groups, see tests/steps
 PICTURES=1 tests/check.sh      # with the pictures on
-COCKPIT=1 CHATS=1 tests/check.sh  # with both sides open
+PANEL=1 CHATS=1 tests/check.sh # with both sides open
+SUIT=castle tests/check.sh     # in the suit
 ```
 
 It runs `codex` and `moonstone` with the same keys and compares every screen, every cursor and every request to the model. A [workflow](.github/workflows/codex.yml) runs it with the newest Codex. You can run it after an update too. The end looks like this:
@@ -376,11 +430,15 @@ Before you send a change, also run `cargo fmt --check` and `cargo clippy --all-t
 
 **It looks like plain Codex.** The terminal has no full color. Check that `echo $COLORTERM` says `truecolor`.
 
-**There is no reactor.** It needs a terminal with pictures and at least 28 rows, 40 for the one in the cockpit. `moonstone set hud on` switches it on.
+**There is no reactor.** It needs a terminal with pictures and at least 28 rows, 40 for the one on the right side. `moonstone set hud on` switches it on.
 
-**There is no cockpit.** It needs a window of at least 150 columns and 28 rows. A smaller font makes room.
+**There is no right side.** Type `/panel`. It needs a window of at least 150 columns and 28 rows. A smaller font makes room.
 
 **I have updated and nothing is new.** An open session keeps the version it was started with. Open a new tab and start `moonstone` again. Your computer does not have to restart.
+
+**The suit makes my fan run.** It works while Codex works. `/suit` takes it off, and `moonstone set motion off` keeps the room but stops everything that moves.
+
+**The map says that it wants the folder of a project.** Without git it does not read your whole home folder. Start `moonstone` in your project.
 
 **The left side says that the list cannot be read.** It needs `sqlite3`, which every Mac has. On Linux install it with your package manager. `/resume` always works.
 
@@ -399,6 +457,8 @@ Before you send a change, also run `cargo fmt --check` and `cargo clippy --all-t
 **Can I use it next to Codex?** Yes. They share the same chats, settings and login.
 
 ## Remove it
+
+Your notes are in `~/.config/moonstone/notes`. Copy them first if you want to keep them.
 
 ```sh
 moonstone setup --undo
@@ -420,7 +480,10 @@ One small Rust program without a framework. Every file does one thing:
 | `src/motion.rs` | everything that moves and when it stops |
 | `src/sprite.rs`, `src/stage.rs` | draws the pictures and puts them on the terminal |
 | `src/hud.rs`, `src/persona.rs` | the facts around the reactor, the greeting and the voice |
-| `src/chats.rs`, `src/cockpit.rs`, `src/deck.rs` | the left side, the right side and the menu |
+| `src/world.rs`, `src/suit.rs` | the rooms in 3D, and how they get behind the words |
+| `src/atlas.rs`, `src/map.rs` | reads a project and shows it as a galaxy |
+| `src/notes.rs` | writing, drawing, saving, handing over |
+| `src/chats.rs`, `src/sidebar.rs`, `src/deck.rs` | the left side, the right side and the menu |
 | `src/pictures.rs`, `src/paste.rs`, `src/player.rs` | attached pictures and video |
 | `src/voice.rs`, `src/voice/live.rs`, `voice/moonstone-voice.swift` | talking, and the live conversation |
 | `src/recall.rs`, `src/keys.rs`, `src/answers.rs` | old prompts, keys, answers of the terminal |
@@ -428,7 +491,7 @@ One small Rust program without a framework. Every file does one thing:
 | `src/color.rs`, `src/avatar.rs`, `src/sound.rs` | themes, the companion in blocks, sounds |
 | `tests/` | the comparison with Codex and its fake model |
 
-For tests of your own there are `MOONSTONE_CODEX` (another program instead of `codex`), `MOONSTONE_AUDIO_FILE` (a recording instead of the microphone), `MOONSTONE_SPEAKER` and `MOONSTONE_PLAYER` (other programs instead of `say` and `afplay`) and `MOONSTONE_THEME`.
+For tests of your own there are `MOONSTONE_CODEX` (another program instead of `codex`), `MOONSTONE_AUDIO_FILE` (a recording instead of the microphone), `MOONSTONE_SPEAKER` and `MOONSTONE_PLAYER` (other programs instead of `say` and `afplay`), `MOONSTONE_COPY` (another program instead of the clipboard) and `MOONSTONE_THEME`.
 
 ## License
 

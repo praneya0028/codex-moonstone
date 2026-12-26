@@ -1,4 +1,4 @@
-//! The cockpit. In a wide window Codex gets a comfortable width, and the right side belongs to your assistant: the reactor, what it does,
+//! The right side. In a wide window Codex gets a comfortable width, and the right side belongs to your assistant: the reactor, what it does,
 //! the gauges, every step and the files that changed. Everything in it is read from the screen, nothing is guessed.
 
 use crate::avatar::Avatar;
@@ -22,8 +22,11 @@ const NAME: usize = 11;
 const EDGES: usize = 5;
 const MOST_CHANGES: usize = 6;
 const LATE_MS: i64 = 1000;
-const KEYS: [(&str, &str); 8] = [
+const KEYS: [(&str, &str); 11] = [
     ("Ctrl+K", "a menu with everything"),
+    ("/suit", "step inside this window"),
+    ("/map", "your project in 3D"),
+    ("/notes", "write and draw"),
     ("/chats", "your earlier chats"),
     ("/panel", "hide or show this side"),
     ("/talk", "speak with me out loud"),
@@ -33,7 +36,7 @@ const KEYS: [(&str, &str); 8] = [
     ("Space", "hold it to dictate"),
 ];
 
-/// Columns for the cockpit in a window of this size.
+/// Columns for the right side in a window of this size.
 pub fn width(cols: usize, rows: usize) -> usize {
     if cols >= FROM.0 && rows >= FROM.1 { WIDTH } else { 0 }
 }
@@ -111,7 +114,7 @@ pub enum State {
 }
 
 #[derive(Default)]
-pub struct Cockpit {
+pub struct Sidebar {
     /// The steps of this turn, also those that are above the screen by now.
     steps: Vec<Step>,
     going: Option<Step>,
@@ -127,7 +130,7 @@ pub struct Cockpit {
     pub message: Option<String>,
 }
 
-impl Cockpit {
+impl Sidebar {
     /// Takes in the steps that are on the screen. `turn` is when Codex began to work, or nothing when it rests.
     /// When it is not `sure` that they belong to it, only what follows the newest known step is new.
     pub fn follow(&mut self, seen: Vec<Step>, sure: bool, turn: Option<i64>, now: i64) {
@@ -154,7 +157,7 @@ impl Cockpit {
     }
 
     /// The files that changed in this turn, the last one first.
-    fn changes(&self) -> Vec<&str> {
+    pub fn changes(&self) -> Vec<&str> {
         let mut files: Vec<&str> = Vec::new();
         for name in self.steps.iter().rev().filter_map(|step| step.change.as_deref()) {
             if !files.contains(&name) {
@@ -355,7 +358,7 @@ pub fn is_building(since: Option<i64>, now: i64) -> bool {
     since.is_some_and(|since| ((now - since) as f64) < OPENS_MS)
 }
 
-/// What the cockpit shows besides the steps.
+/// What the right side shows besides the steps.
 #[derive(Clone, Copy)]
 pub struct Scene<'a> {
     pub theme: &'a Theme,
@@ -380,52 +383,52 @@ mod tests {
         Step { how, words: text.chars().map(Cell::of).collect(), change }
     }
 
-    fn follow(cockpit: &mut Cockpit, seen: &[&str], turn: Option<i64>, now: i64) -> Vec<String> {
+    fn follow(sidebar: &mut Sidebar, seen: &[&str], turn: Option<i64>, now: i64) -> Vec<String> {
         let steps = seen.iter().map(|text| text.strip_prefix('*').map_or(step(text, How::Good), |text| step(text, How::Going))).collect();
-        cockpit.follow(steps, true, turn, now);
-        cockpit.steps.iter().map(|step| step.words.iter().map(Cell::column).collect()).collect()
+        sidebar.follow(steps, true, turn, now);
+        sidebar.steps.iter().map(|step| step.words.iter().map(Cell::column).collect()).collect()
     }
 
     #[test]
     fn remembers_what_has_left_the_screen() {
-        let mut cockpit = Cockpit::default();
-        assert!(follow(&mut cockpit, &["from an old chat"], None, 0).is_empty());
-        assert_eq!(follow(&mut cockpit, &["a", "*b"], Some(100), 100), ["a"]);
-        assert_eq!(follow(&mut cockpit, &["a", "b", "a"], Some(100), 200), ["a", "b", "a"]);
+        let mut sidebar = Sidebar::default();
+        assert!(follow(&mut sidebar, &["from an old chat"], None, 0).is_empty());
+        assert_eq!(follow(&mut sidebar, &["a", "*b"], Some(100), 100), ["a"]);
+        assert_eq!(follow(&mut sidebar, &["a", "b", "a"], Some(100), 200), ["a", "b", "a"]);
         // The first ones are above the screen, two new ones came.
-        assert_eq!(follow(&mut cockpit, &["a", "Update(x)", "Update(x)"], Some(100), 300), ["a", "b", "a", "Update(x)", "Update(x)"]);
-        assert_eq!(cockpit.changes(), ["x"]);
+        assert_eq!(follow(&mut sidebar, &["a", "Update(x)", "Update(x)"], Some(100), 300), ["a", "b", "a", "Update(x)", "Update(x)"]);
+        assert_eq!(sidebar.changes(), ["x"]);
         // You scroll up and down again.
-        assert_eq!(follow(&mut cockpit, &["a", "b"], Some(100), 400).len(), 5);
-        assert_eq!(follow(&mut cockpit, &[], Some(100), 400).len(), 5);
+        assert_eq!(follow(&mut sidebar, &["a", "b"], Some(100), 400).len(), 5);
+        assert_eq!(follow(&mut sidebar, &[], Some(100), 400).len(), 5);
         // The same two again and again, with the first ones above the screen.
-        assert_eq!(follow(&mut cockpit, &["Update(x)", "b"], Some(100), 500).len(), 6);
-        assert_eq!(follow(&mut cockpit, &["Update(x)", "b", "Update(x)"], Some(100), 600).len(), 7);
-        assert_eq!(follow(&mut cockpit, &["b", "Update(x)", "b"], Some(100), 700).len(), 8);
+        assert_eq!(follow(&mut sidebar, &["Update(x)", "b"], Some(100), 500).len(), 6);
+        assert_eq!(follow(&mut sidebar, &["Update(x)", "b", "Update(x)"], Some(100), 600).len(), 7);
+        assert_eq!(follow(&mut sidebar, &["b", "Update(x)", "b"], Some(100), 700).len(), 8);
         // All details are open: some steps are left out there and others say more.
-        assert_eq!(follow(&mut cockpit, &["a", "Update(x) more"], Some(100), 800).len(), 8);
+        assert_eq!(follow(&mut sidebar, &["a", "Update(x) more"], Some(100), 800).len(), 8);
         // It is done, and everything stays until the next message.
-        assert_eq!((follow(&mut cockpit, &["b", "c"], None, 2100).len(), cockpit.took), (9, Some(2000)));
-        assert_eq!(follow(&mut cockpit, &["something else"], None, 9000).len(), 9);
-        assert!(follow(&mut cockpit, &[], Some(5000), 5000).is_empty());
+        assert_eq!((follow(&mut sidebar, &["b", "c"], None, 2100).len(), sidebar.took), (9, Some(2000)));
+        assert_eq!(follow(&mut sidebar, &["something else"], None, 9000).len(), 9);
+        assert!(follow(&mut sidebar, &[], Some(5000), 5000).is_empty());
     }
 
     #[test]
     fn looking_around_is_one_step() {
-        let mut cockpit = Cockpit::default();
+        let mut sidebar = Sidebar::default();
         for seen in [&["Listed files in src"][..], &["Read a.rs"], &["Explored files"], &["Explored files", "Ran make"], &["Explored files", "Ran make", "Read b.rs"]] {
-            follow(&mut cockpit, seen, Some(100), 100);
+            follow(&mut sidebar, seen, Some(100), 100);
         }
-        assert_eq!(follow(&mut cockpit, &[], Some(100), 100), ["Explored files", "Ran make", "Read b.rs"]);
+        assert_eq!(follow(&mut sidebar, &[], Some(100), 100), ["Explored files", "Ran make", "Read b.rs"]);
     }
 
     #[test]
     fn scrolling_back_brings_nothing_old() {
-        let mut cockpit = Cockpit::default();
-        follow(&mut cockpit, &["a", "b"], Some(100), 100);
+        let mut sidebar = Sidebar::default();
+        follow(&mut sidebar, &["a", "b"], Some(100), 100);
         let mut unsure = |seen: &[&str]| {
-            cockpit.follow(seen.iter().map(|text| step(text, How::Good)).collect(), false, Some(100), 200);
-            cockpit.steps.len()
+            sidebar.follow(seen.iter().map(|text| step(text, How::Good)).collect(), false, Some(100), 200);
+            sidebar.steps.len()
         };
         // An earlier turn, and then the end of this one again.
         assert_eq!((unsure(&["x", "y"]), unsure(&["x", "a"]), unsure(&["a", "b", "c"])), (2, 2, 3));
@@ -433,19 +436,19 @@ mod tests {
 
     #[test]
     fn another_chat_has_none_of_it() {
-        let mut cockpit = Cockpit::default();
+        let mut sidebar = Sidebar::default();
         let said = |text: &str| Some(text.to_string());
-        follow(&mut cockpit, &["a"], Some(100), 100);
-        cockpit.belongs(said("one"), false);
-        follow(&mut cockpit, &["a"], None, 900);
+        follow(&mut sidebar, &["a"], Some(100), 100);
+        sidebar.belongs(said("one"), false);
+        follow(&mut sidebar, &["a"], None, 900);
         // Its message has left the screen, or you look at an older one.
-        cockpit.belongs(None, false);
-        cockpit.belongs(said("zero"), true);
-        assert_eq!((cockpit.steps.len(), cockpit.took), (1, Some(800)));
-        cockpit.belongs(said("zero"), false);
-        assert_eq!((cockpit.steps.len(), cockpit.took), (0, None));
+        sidebar.belongs(None, false);
+        sidebar.belongs(said("zero"), true);
+        assert_eq!((sidebar.steps.len(), sidebar.took), (1, Some(800)));
+        sidebar.belongs(said("zero"), false);
+        assert_eq!((sidebar.steps.len(), sidebar.took), (0, None));
         // The steps of that chat are not from now either.
-        assert!(follow(&mut cockpit, &["b"], None, 1000).is_empty());
+        assert!(follow(&mut sidebar, &["b"], None, 1000).is_empty());
     }
 
     #[test]

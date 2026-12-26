@@ -2,9 +2,9 @@
 
 mod answers;
 mod app;
+mod atlas;
 mod avatar;
 mod chats;
-mod cockpit;
 mod color;
 mod config;
 mod deck;
@@ -13,7 +13,9 @@ mod hud;
 mod keys;
 mod launch;
 mod line;
+mod map;
 mod motion;
+mod notes;
 mod paint;
 mod paste;
 mod persona;
@@ -23,12 +25,15 @@ mod pty;
 mod recall;
 mod screen;
 mod setup;
+mod sidebar;
 mod skin;
 mod sound;
 mod sprite;
 mod stage;
 mod statusline;
+mod suit;
 mod voice;
+mod world;
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -92,7 +97,7 @@ fn replay(args: &[&str]) {
 
 fn show_settings() {
     let config = config::Config::load();
-    println!("theme        {}\navatar       {}", config.theme, config.avatar);
+    println!("theme        {}\navatar       {}\nworld        {}", config.theme, config.avatar, config.world);
     for (name, value, about) in
         [("name", &config.name, "what your assistant is called"), ("you", &config.you, "what it calls you"), ("speaker", &config.speaker, "the voice it speaks with")]
     {
@@ -113,6 +118,13 @@ fn change_setting(name: &str, value: &str) -> i32 {
             return 2;
         }
         return save(name, &format!("\"{value}\""), &format!("{name} is {value} now"));
+    }
+    if name == "world" {
+        if !world::PLACES.iter().any(|place| place.name == value) {
+            eprintln!("Use one of these: {}", world::PLACES.map(|place| place.name).join(", "));
+            return 2;
+        }
+        return save(name, &format!("\"{value}\""), &format!("The suit takes you to {value} now"));
     }
     let Some(switch) = config::SWITCHES.iter().find(|switch| switch.name == name) else {
         eprintln!("There is no setting called {name}. See them all with: moonstone settings");

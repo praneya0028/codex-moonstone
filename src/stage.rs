@@ -66,7 +66,7 @@ pub struct Stage {
     kept_size: usize,
     /// What the kept pictures were drawn for: the size of a cell and the colors.
     made_for: Option<((f64, f64), [Color; 3])>,
-    /// One for the middle of a new chat and one for the cockpit, the one in use first.
+    /// One for the middle of a new chat and one for the right side, the one in use first.
     cores: Vec<Core>,
 }
 
@@ -117,7 +117,7 @@ pub fn cell_of(cell: (f64, f64)) -> (f64, f64) {
     if cell.0 > 0.0 && cell.1 > 0.0 { cell } else { (8.0, 16.0) }
 }
 
-fn place(area: (usize, usize, usize, usize)) -> Placed {
+pub fn place(area: (usize, usize, usize, usize)) -> Placed {
     Placed { x: area.0, y: area.1, cols: area.2, rows: area.3, hash: 0 }
 }
 

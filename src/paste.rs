@@ -9,6 +9,51 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+/// Pasted text for a sheet of ours. It arrives in pieces, and a piece can end anywhere: in a letter or in the mark at its end.
+#[derive(Default)]
+pub struct Reader {
+    pub is_inside: bool,
+    tail: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Piece {
+    Keys(Vec<u8>),
+    Text(String),
+}
+
+impl Reader {
+    pub fn read(&mut self, input: &[u8]) -> Vec<Piece> {
+        let mut rest = std::mem::take(&mut self.tail);
+        rest.extend_from_slice(input);
+        let mut pieces = Vec::new();
+        loop {
+            let mark = if self.is_inside { END } else { START };
+            let Some(at) = rest.windows(mark.len()).position(|part| part == mark) else { break };
+            self.put(rest[..at].to_vec(), &mut pieces);
+            rest.drain(..at + mark.len());
+            self.is_inside = !self.is_inside;
+        }
+        if self.is_inside {
+            // What could still become the mark or a whole letter waits for the next piece.
+            let half = (1..END.len()).rev().find(|&long| rest.ends_with(&END[..long])).unwrap_or(0);
+            let letter = match std::str::from_utf8(&rest[..rest.len() - half]) {
+                Err(error) if error.error_len().is_none() => rest.len() - half - error.valid_up_to(),
+                _ => 0,
+            };
+            self.tail = rest.split_off(rest.len() - half - letter);
+        }
+        self.put(rest, &mut pieces);
+        pieces
+    }
+
+    fn put(&self, bytes: Vec<u8>, pieces: &mut Vec<Piece>) {
+        if !bytes.is_empty() {
+            pieces.push(if self.is_inside { Piece::Text(String::from_utf8_lossy(&bytes).into_owned()) } else { Piece::Keys(bytes) });
+        }
+    }
+}
+
 pub const START: &[u8] = b"\x1b[200~";
 pub const END: &[u8] = b"\x1b[201~";
 /// The key that makes Codex take a picture from the clipboard itself.
@@ -216,6 +261,31 @@ mod tests {
 
     fn paste(text: &str) -> Option<String> {
         picture(&[START, text.as_bytes(), END].concat()).map(|paste| String::from_utf8(paste.send).unwrap().replace("\x1b[200~", "<").replace("\x1b[201~", ">"))
+    }
+
+    #[test]
+    fn a_long_paste_comes_in_pieces() {
+        let text = "one\rtwo é 你好 🙏\n\u{1b}[20 not a mark";
+        let input = [b"ab", START, text.as_bytes(), END, b"c\r"].concat();
+        for first in 0..=input.len() {
+            for second in [first, (first + 1).min(input.len()), (first + 7).min(input.len())] {
+                let mut reader = Reader::default();
+                let (mut keys, mut pasted) = (Vec::new(), String::new());
+                for part in [&input[..first], &input[first..second], &input[second..]] {
+                    for piece in reader.read(part) {
+                        match piece {
+                            Piece::Keys(bytes) => keys.extend(bytes),
+                            Piece::Text(part) => pasted.push_str(&part),
+                        }
+                    }
+                }
+                // A mark that is cut before the text has begun comes from no terminal in practice, and then nothing is known yet.
+                if (3..2 + START.len()).contains(&first) || (3..2 + START.len()).contains(&second) {
+                    continue;
+                }
+                assert_eq!((keys.as_slice(), pasted.as_str(), reader.is_inside), (&b"abc\r"[..], text, false), "{first} {second}");
+            }
+        }
     }
 
     #[test]

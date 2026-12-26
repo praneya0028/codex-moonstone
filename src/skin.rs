@@ -3,19 +3,23 @@
 use std::path::PathBuf;
 
 use crate::chats::{self, Chats};
-use crate::cockpit::{self, Cockpit, Gauge, Scene, State};
 use crate::color::{Color, Theme};
 use crate::deck::Deck;
 use crate::grid::*;
 use crate::hud;
 use crate::keys;
 use crate::line::Line;
+use crate::map::Map;
+use crate::notes::Notes;
 use crate::paint::{Composer, Cursor, Frame, INPUT_COLUMN, MENU_ROWS, Painter};
 use crate::persona;
 use crate::pictures::Pictures;
 use crate::player::Player;
 use crate::screen::{Placed, Screen};
+use crate::sidebar::{self, Gauge, Scene, Sidebar, State};
 use crate::stage::{self, Look, Stage, Wish};
+use crate::suit::{self, Layer, Suit};
+use crate::world::Kind;
 
 const FRAME_START: &[u8] = b"\x1b[?2026h";
 const BACKGROUND: &[u8] = b"\x1b]11;rgb:";
@@ -29,7 +33,7 @@ const FRAME_END: &[u8] = b"\x1b[?2026l";
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Door {
     Chats,
-    Cockpit,
+    Panel,
     Deck,
 }
 
@@ -51,11 +55,16 @@ pub const DECK: &str = "/deck";
 pub const PLAY: &str = "/play";
 pub const PANEL: &str = "/panel";
 pub const CHATS: &str = "/chats";
-const OWN: [&str; 5] = [TALK, DECK, PLAY, PANEL, CHATS];
+pub const SUIT: &str = "/suit";
+pub const MAP: &str = "/map";
+pub const NOTES: &str = "/notes";
+const OWN: [&str; 8] = [TALK, DECK, PLAY, PANEL, CHATS, SUIT, MAP, NOTES];
+/// How much of the room is there behind a new chat, behind the words and behind a panel.
+const ROOM: [f32; 3] = [1.0, 0.72, 0.4];
 const DECK_KEY: &str = "Ctrl+K menu";
 /// They stand in front of it while their side is closed.
 const CHATS_KEY: &str = "/chats left side";
-const COCKPIT_KEY: &str = "/panel right side";
+const PANEL_KEY: &str = "/panel right side";
 /// Codex shows its own voice in one of the last rows.
 const CODEX_VOICE_ROWS: usize = 12;
 
@@ -98,10 +107,10 @@ pub struct Skin {
     pub pictures: Pictures,
     pub stage: Stage,
     pub deck: Deck,
-    pub cockpit: Cockpit,
+    pub sidebar: Sidebar,
     /// The words at the input line that can be clicked: their row, where they start and end, and where they lead.
     marks: Vec<(usize, std::ops::Range<usize>, Door)>,
-    /// Columns of the cockpit on the right. Codex does not know about them.
+    /// Columns of the right side on the right. Codex does not know about them.
     pub panel: usize,
     /// Columns of the chats on the left. Codex's first column stands behind them.
     pub left: usize,
@@ -109,8 +118,17 @@ pub struct Skin {
     /// Codex uses a command that nobody moves to the right place. It gets its first column back.
     pub is_strange: bool,
     pub player: Player,
+    pub suit: Suit,
+    pub map: Map,
+    pub notes: Notes,
+    layer: Layer,
+    /// The cells that were written since the last picture.
+    wiped: Vec<bool>,
+    /// Nobody looks at this window.
+    pub is_alone: bool,
     /// Codex has just closed one of our panels, because it has something to ask.
     pub interrupted: bool,
+    pub was_writing: bool,
     /// What your assistant is called, and what it calls you.
     pub name: String,
     pub you: String,
@@ -145,14 +163,21 @@ impl Skin {
             pictures: Pictures::default(),
             stage: Stage::default(),
             deck: Deck::default(),
-            cockpit: Cockpit::default(),
+            sidebar: Sidebar::default(),
             marks: Vec::new(),
             panel: 0,
             left: 0,
             chats: Chats::default(),
             is_strange: false,
             player: Player::default(),
+            suit: Suit::default(),
+            map: Map::default(),
+            notes: Notes::default(),
+            layer: Layer::default(),
+            wiped: Vec::new(),
+            is_alone: false,
             interrupted: false,
+            was_writing: false,
             name: String::new(),
             you: String::new(),
             has_voice: false,
@@ -163,13 +188,16 @@ impl Skin {
 
     /// You are back in this window or tab. All pictures are sent again.
     pub fn come_back(&mut self) {
+        self.screen.moved.extend(self.screen.placed.keys());
         self.stage.doubt(true);
         self.pictures.again();
         self.player.again();
+        self.layer.is_doubted = true;
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.stage.doubt(true);
+        self.layer.is_doubted = true;
         self.screen.resize(cols, rows);
         self.shown = Grid::new(cols, rows);
         self.canvas = Grid::new(cols, rows);
@@ -181,6 +209,18 @@ impl Skin {
 
     /// Keys on their way to Codex. Only looked at, never changed.
     pub fn notice(&mut self, input: &[u8], now: i64) {
+        if self.suit.is_on && !self.has_large() {
+            let size = (self.screen.grid.cols, self.screen.grid.rows);
+            for mouse in keys::parts(input).into_iter().filter_map(keys::mouse) {
+                self.suit.point((mouse.x, mouse.y), size, mouse.is_left_down(), now);
+            }
+            if keys::is_enter(input)
+                && self.has_draft()
+                && let Some(composer) = self.composer
+            {
+                self.suit.wave(Kind::Sent, ((composer.left + composer.width / 2) as f32 / size.0 as f32, composer.mark as f32 / size.1 as f32), now);
+            }
+        }
         if !keys::is_quiet(input) {
             if now - self.painter.motion.key_at > LONG_AGO_MS {
                 self.stage.doubt(false);
@@ -199,7 +239,7 @@ impl Skin {
             let start = self.composer.map_or(0, |composer| composer.start.min(self.text.len()));
             let is_chosen = |name: &str| self.text[..start].iter().rev().take(MENU_ROWS).any(|row| Line(row).has(&format!("› {name}")));
             if ELSEWHERE.iter().any(|name| line.trim_end() == *name || (line.starts_with('/') && is_chosen(name))) {
-                self.cockpit.forget();
+                self.sidebar.forget();
                 self.chats.forget();
             }
         }
@@ -383,13 +423,19 @@ impl Skin {
 
     /// True while one of the short animations still has frames to show.
     pub fn is_moving(&self, now: i64) -> bool {
-        self.enabled && (now < self.painter.motion.until || self.pictures.is_moving(now) || self.deck.is_moving(now) || self.player.is_moving(now))
+        self.enabled
+            && (now < self.painter.motion.until
+                || self.pictures.is_moving(now)
+                || self.deck.is_moving(now)
+                || self.player.is_moving(now)
+                || !self.is_alone && (self.map.is_moving(now) || self.is_in_suit() && !self.has_large() && self.suit.is_moving(now)))
     }
 
     fn overlay(&mut self, now: i64, out: &mut Vec<u8>) {
         if self.lost {
             self.shut_panels();
             self.player.make_room(out);
+            self.layer.leave(out);
             return self.stage.clear(out);
         }
         if self.screen.cursor_saved {
@@ -401,6 +447,8 @@ impl Skin {
             self.shut_panels();
             self.painted.fill(false);
             self.stage.forget();
+            self.layer.forget();
+            self.suit.again();
             return self.hide_cursor(out);
         }
         // Codex's own output must always get through, so any fault in here only switches the look off.
@@ -408,6 +456,7 @@ impl Skin {
         let shown = self.stage.shown;
         let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.design(now);
+            self.imagine(now, out);
             self.pictures.make_room(&self.screen, out);
             self.player.make_room(out);
             self.pictures.left.append(&mut self.player.left);
@@ -415,11 +464,16 @@ impl Skin {
             let mut wishes = std::mem::take(&mut self.painter.wishes);
             let is_ours = self.enabled && !self.screen.away;
             let frame = self.pictures.frame();
-            let is_free = |wish: &Wish| !self.pictures.is_open() || (self.is_in_cockpit(wish) && frame.is_some_and(|frame| !meets(wish.area, frame)));
+            let is_free = |wish: &Wish| !self.pictures.is_open() || (self.is_in_sidebar(wish) && frame.is_some_and(|frame| !meets(wish.area, frame)));
             wishes.retain(|wish| is_ours && is_free(wish) && !self.screen.placed.values().any(|placed| placed.meets(wish.area)));
             let left = self.stage.leave(&wishes, out);
             self.pictures.left.extend(left);
             let areas: Vec<Area> = self.pictures.area().or(self.player.area()).into_iter().chain(wishes.iter().map(|wish| wish.area)).collect();
+            if self.painter.pictures && !self.layer.is_empty() {
+                let sides = if self.map.is_open() { (0, 0) } else { (self.left, self.panel) };
+                let old = self.layer.arrange((self.canvas.cols, self.canvas.rows), sides, &self.others(&areas, &wishes), out);
+                self.pictures.left.extend(old.into_iter().map(stage::place));
+            }
             let touched = self.emit(&areas, out);
             let (large, wished) = touched.split_at(touched.len() - wishes.len());
             self.pictures.place(large.contains(&true), &mut self.screen, out);
@@ -428,15 +482,125 @@ impl Skin {
             if self.stage.place(&wishes, wished, &self.theme, self.pictures.cell, is_typing, out) {
                 self.painter.motion.follow_up();
             }
+            if self.painter.pictures {
+                self.layer.place(&self.wiped, out);
+            }
             self.hide_cursor(out);
         }));
         if painted.is_err() {
             out.truncate(start);
             self.stage.shown = shown;
             self.stage.clear(out);
+            self.layer.leave(out);
             self.enabled = false;
             self.composer = None;
         }
+    }
+
+    /// The map, a picture or a video has the window for itself.
+    fn has_large(&self) -> bool {
+        self.map.is_open() || self.pictures.is_open() || self.player.is_open()
+    }
+
+    pub fn is_in_suit(&self) -> bool {
+        self.suit.is_on && self.enabled && self.screen.alternate && !self.screen.away
+    }
+
+    /// The room behind the words.
+    fn imagine(&mut self, now: i64, out: &mut Vec<u8>) {
+        if self.map.is_open() && self.enabled {
+            return self.chart(now);
+        }
+        if !self.is_in_suit() {
+            if !self.layer.is_empty() {
+                let old = self.layer.leave(out);
+                self.pictures.left.extend(old.into_iter().map(stage::place));
+            }
+            self.suit.again();
+            return;
+        }
+        let size = (self.canvas.cols, self.canvas.rows);
+        let used = |gauge: &Gauge| if gauge.is_free { 100 - gauge.percent } else { gauge.percent } as f32 / 100.0;
+        let gauges = self.gauges();
+        let is_large = self.pictures.is_open() || self.player.is_open();
+        let core = self.painter.wishes.iter().find(|wish| matches!(wish.look, Look::Core(_))).map(|wish| wish.area);
+        let is_new = self.painter.has_header && self.painter.messages.is_empty();
+        let middle = match core.filter(|_| is_new) {
+            Some((x, y, wide, tall)) => (x as f32 + wide as f32 / 2.0, y as f32 + tall as f32 / 2.0),
+            None => ((self.left + size.0 - self.panel) as f32 / 2.0, size.1 as f32 * 0.46),
+        };
+        let moment = suit::Now {
+            middle: (middle.0 / size.0 as f32, middle.1 / size.1 as f32),
+            time: now,
+            size,
+            shape: self.painter.shape as f32,
+            is_busy: self.painter.motion.is_busy(),
+            needs_you: self.painter.needs_you,
+            is_typing: self.painter.motion.is_typing(),
+            holds_still: self.is_alone || is_large,
+            gauges: [gauges.iter().find(|gauge| gauge.name == "context").map(used), gauges.iter().find(|gauge| gauge.name != "context").map(used)],
+        };
+        self.layer.paint_with(&self.theme, self.suit.place);
+        if let Some(drawing) = self.suit.draw(&moment) {
+            self.layer.take(&drawing, size, moment.shape, self.painter.pictures);
+        }
+        let desk = self.desk().filter(|_| !self.painter.pictures);
+        let front: Vec<Area> = desk.into_iter().chain(self.deck.area()).chain(self.notes.area()).chain(self.pictures.frame()).chain(self.player.frame()).collect();
+        self.layer.look_through(
+            &self.canvas,
+            &front,
+            core,
+            moment.shape,
+            ROOM[if self.deck.is_open() || self.notes.is_open() || is_large { 2 } else { usize::from(!is_new) }],
+            suit::GAP,
+        );
+        if !self.painter.pictures {
+            self.layer.dot(&mut self.canvas, &mut self.screen, &self.theme);
+        }
+    }
+
+    /// The map has the whole window.
+    fn chart(&mut self, now: i64) {
+        let changed = self.sidebar.changes().into_iter().map(String::from).collect::<Vec<_>>();
+        let shape = self.painter.shape as f32;
+        let drawing = self.map.paint(&mut self.canvas, &mut self.screen, &self.theme, shape, &changed, now);
+        if !self.map.is_open() {
+            return;
+        }
+        let size = (self.canvas.cols, self.canvas.rows);
+        self.painter.wishes.clear();
+        self.pictures.cover = Some((0, 0, size.0, size.1));
+        self.layer.paint_with(&self.theme, 0);
+        if let Some(drawing) = drawing {
+            self.layer.take(&drawing, size, shape, self.painter.pictures);
+            self.suit.again();
+        }
+        self.layer.look_through(&self.canvas, &[], None, shape, 1.0, 2);
+        if !self.painter.pictures {
+            self.layer.dot(&mut self.canvas, &mut self.screen, &self.theme);
+        }
+    }
+
+    /// Where the room has no place: other pictures, and the rows you type in.
+    fn others(&self, pictures: &[Area], wishes: &[Wish]) -> Vec<Area> {
+        if self.map.is_open() {
+            return Vec::new();
+        }
+        let placed = self.screen.placed.values().map(|placed| (placed.x, placed.y, placed.cols, placed.rows));
+        let frames = self.pictures.frame().into_iter().chain(self.player.frame());
+        let desk = self.desk().map(|(x, y, cols, rows)| {
+            // The wave stands right above it.
+            let wave = wishes.iter().find(|wish| matches!(wish.look, Look::Pulse(..)) && wish.area.1 + wish.area.3 == y).map_or(0, |wish| wish.area.3);
+            (x, y - wave, cols, rows + wave)
+        });
+        // The small face walks up and down in the first columns.
+        let face = wishes.iter().any(|wish| matches!(wish.look, Look::Face(_))).then_some((self.left, 0, 2, self.canvas.rows));
+        pictures.iter().copied().chain(placed).chain(frames).chain(desk).chain(face).collect()
+    }
+
+    /// The rows you type in.
+    fn desk(&self) -> Option<Area> {
+        self.composer.map(|composer| (self.left, composer.start, self.canvas.cols - self.left - self.panel, self.canvas.rows - composer.start))
     }
 
     fn design(&mut self, now: i64) {
@@ -458,8 +622,8 @@ impl Skin {
         self.painter.shape = tall / wide;
         let (x, y) = self.screen.cursor();
         let cols = self.screen.grid.cols - self.panel;
-        let place = self.cockpit_place();
-        self.painter.has_cockpit = place.is_some();
+        let place = self.sidebar_place();
+        self.painter.has_sidebar = place.is_some();
         let old_core = self.painter.core_size;
         let frame = Frame {
             source: &self.screen.grid,
@@ -484,10 +648,10 @@ impl Skin {
         self.look_ahead(now);
         // The window can already be smaller than what was planned for it.
         let (wide, tall) = (self.canvas.cols, self.canvas.rows);
-        if self.panel > 0 && cockpit::width(wide, tall) > 0 {
+        if self.panel > 0 && sidebar::width(wide, tall) > 0 {
             self.fly(cols, is_new);
         } else {
-            self.cockpit.close();
+            self.sidebar.close();
         }
         if self.chats.is_focused && self.painter.asking {
             // A question comes first.
@@ -496,7 +660,7 @@ impl Skin {
         }
         if self.left > 0 && chats::width(wide, tall, 0) > 0 {
             self.chats.paint(&mut self.canvas, &mut self.screen, &self.painter.motion, &self.theme, self.left, now);
-            if self.chats.is_waiting() || cockpit::is_building(self.chats.since, self.painter.motion.now) {
+            if self.chats.is_waiting() || sidebar::is_building(self.chats.since, self.painter.motion.now) {
                 self.painter.motion.look_again();
             }
         } else {
@@ -542,7 +706,7 @@ impl Skin {
         let calm = note.is_none() && self.painter.hud && !self.painter.zen && !self.painter.motion.is_busy() && self.is_box_empty();
         let doors = [
             (Door::Chats, CHATS_KEY, self.left == 0 && !self.is_strange && chats::width(wide, tall, 0) > 0),
-            (Door::Cockpit, COCKPIT_KEY, self.panel == 0 && cockpit::width(wide, tall) > 0),
+            (Door::Panel, PANEL_KEY, self.panel == 0 && sidebar::width(wide, tall) > 0),
             (Door::Deck, DECK_KEY, true),
         ];
         let doors: Vec<_> = doors.into_iter().filter(|door| door.2).collect();
@@ -576,7 +740,7 @@ impl Skin {
         }
         self.pictures.paint(&mut self.canvas, &mut self.screen, &self.theme, now);
         if self.deck.is_open() {
-            // The cockpit has them already.
+            // The right side has them already.
             self.deck.gauges = if self.panel == 0 { self.gauges() } else { Vec::new() };
         }
         if let Some(area) = self.deck.paint(&mut self.canvas, &mut self.screen, &self.theme, &self.painter.motion, &self.you, now) {
@@ -593,6 +757,14 @@ impl Skin {
             }
             self.pictures.cover = self.deck.area();
         }
+        if self.notes.is_open() {
+            self.notes.paint(&mut self.canvas, &mut self.screen, &self.theme);
+            // The chat goes on next to it, with everything in it.
+            if let Some(area) = self.notes.area() {
+                self.painter.wishes.retain(|wish| !meets(wish.area, area));
+            }
+            self.pictures.cover = self.notes.area();
+        }
         if self.player.is_open() {
             self.player.paint(&mut self.canvas, &mut self.screen, &self.theme, self.pictures.cell, now);
             self.clear_stage(self.player.frame());
@@ -602,19 +774,22 @@ impl Skin {
 
     /// A question from Codex, or another screen, is more important than anything of ours.
     fn shut_panels(&mut self) {
-        self.interrupted |= self.deck.is_open() || self.player.is_open();
+        self.interrupted |= self.deck.is_open() || self.player.is_open() || self.map.is_open() || self.notes.is_open();
+        self.was_writing |= self.notes.is_open();
+        self.notes.shut();
         self.deck.shut();
+        self.map.shut();
         self.player.shut();
     }
 
-    /// An open panel has the stage for itself. Only the reactor in the cockpit stays, when it stands next to it.
+    /// An open panel has the stage for itself. Only the reactor on the right side stays, when it stands next to it.
     fn clear_stage(&mut self, panel: Option<Area>) {
         let mut wishes = std::mem::take(&mut self.painter.wishes);
-        wishes.retain(|wish| self.is_in_cockpit(wish) && panel.is_some_and(|panel| !meets(wish.area, panel)));
+        wishes.retain(|wish| self.is_in_sidebar(wish) && panel.is_some_and(|panel| !meets(wish.area, panel)));
         self.painter.wishes = wishes;
     }
 
-    fn is_in_cockpit(&self, wish: &Wish) -> bool {
+    fn is_in_sidebar(&self, wish: &Wish) -> bool {
         self.panel > 0 && matches!(wish.look, Look::Core(_)) && wish.area.0 >= self.screen.grid.cols - self.panel
     }
 
@@ -622,19 +797,19 @@ impl Skin {
     pub fn door(&self, x: usize, y: usize) -> Option<Door> {
         let is_cross = |from: usize, to: usize| y <= 2 && (from..to).contains(&x);
         match () {
-            _ if self.panel > 0 && cockpit::is_cross(self.canvas.cols, x, y) => Some(Door::Cockpit),
+            _ if self.panel > 0 && sidebar::is_cross(self.canvas.cols, x, y) => Some(Door::Panel),
             _ if self.left > 0 && is_cross(self.left - 7, self.left - 1) => Some(Door::Chats),
             _ => self.marks.iter().find(|(row, columns, _)| *row == y && columns.contains(&x)).map(|mark| mark.2),
         }
     }
 
-    /// Columns and rows of the reactor in the cockpit.
-    fn cockpit_place(&self) -> Option<(usize, usize)> {
+    /// Columns and rows of the reactor on the right side.
+    fn sidebar_place(&self) -> Option<(usize, usize)> {
         let is_there = self.panel > 0 && self.painter.pictures && self.painter.hud;
-        is_there.then(|| cockpit::reactor(self.panel, self.screen.grid.rows, self.painter.shape)).flatten()
+        is_there.then(|| sidebar::reactor(self.panel, self.screen.grid.rows, self.painter.shape)).flatten()
     }
 
-    /// Draws the cockpit next to the chat.
+    /// Draws the right side next to the chat.
     fn fly(&mut self, left: usize, is_new: bool) {
         let painter = &mut self.painter;
         let motion = &painter.motion;
@@ -644,16 +819,16 @@ impl Skin {
             (start..=end).rev().map(|y| self.text[y][left..left + wide].iter().collect::<String>().trim().to_string()).find(|line| !line.is_empty())
         };
         let message = newest.and_then(last_line);
-        let is_this = message.is_some() && self.cockpit.message == message;
+        let is_this = message.is_some() && self.sidebar.message == message;
         if self.is_scrolled && message.is_some() && !is_this {
             // You look at an earlier turn.
             steps.clear();
         }
-        self.cockpit.follow(steps, !self.is_scrolled || is_this, motion.since(), motion.now);
+        self.sidebar.follow(steps, !self.is_scrolled || is_this, motion.since(), motion.now);
         if is_new && !motion.is_busy() {
-            self.cockpit.forget();
+            self.sidebar.forget();
         } else {
-            self.cockpit.belongs(message, self.is_scrolled);
+            self.sidebar.belongs(message, self.is_scrolled);
         }
         let state = match () {
             _ if painter.needs_you => State::Asks,
@@ -666,9 +841,9 @@ impl Skin {
         let facts = if painter.core_size.is_some() && is_new { &[] } else { &painter.facts[..] };
         let facts: Vec<_> = facts.iter().filter(|fact| !matches!(fact.0, "MEMORY" | "MODEL")).cloned().collect();
         if self.composer.is_some() {
-            self.cockpit.gauges = self.gauges();
+            self.sidebar.gauges = self.gauges();
         }
-        let gauges = if self.painter.core_size.is_some() && is_new { Vec::new() } else { self.cockpit.gauges.clone() };
+        let gauges = if self.painter.core_size.is_some() && is_new { Vec::new() } else { self.sidebar.gauges.clone() };
         let scene = Scene {
             theme: &self.theme,
             left,
@@ -680,8 +855,8 @@ impl Skin {
             facts: &facts,
             gauges: &gauges,
         };
-        let place = self.cockpit.paint(&mut self.canvas, &mut self.screen, &self.painter.motion, &scene);
-        if self.cockpit.is_opening(self.painter.motion.now) {
+        let place = self.sidebar.paint(&mut self.canvas, &mut self.screen, &self.painter.motion, &scene);
+        if self.sidebar.is_opening(self.painter.motion.now) {
             self.painter.motion.look_again();
         }
         if let Some(area) = place
@@ -699,7 +874,7 @@ impl Skin {
                 self.painter.motion.look_again();
             }
             // The other one follows without haste, so neither /clear nor your first message has to wait for it.
-            if let Some(place) = self.cockpit_place() {
+            if let Some(place) = self.sidebar_place() {
                 let other = if size == place { self.painter.large_core } else { Some(place) };
                 if let Some(other) = other {
                     self.stage.prepare_core(&self.theme, self.pictures.cell, other);
@@ -707,7 +882,7 @@ impl Skin {
             }
         } else {
             self.painter.core_ready = false;
-            if !self.painter.messages.is_empty() && cockpit::width(self.canvas.cols, self.canvas.rows) == 0 {
+            if !self.painter.messages.is_empty() && sidebar::width(self.canvas.cols, self.canvas.rows) == 0 {
                 self.stage.drop_core();
             }
             if self.panel == 0 {
@@ -733,8 +908,14 @@ impl Skin {
             self.cursor_hidden = false;
         }
         let waiting = self.speech.as_ref().is_some_and(|speech| speech.sent.is_none_or(|sent| sent == self.anchor()));
-        let hide =
-            (waiting && self.composer.is_some() || self.pictures.is_open() || self.deck.is_open() || self.player.is_open() || self.chats.is_focused) && self.screen.cursor_visible;
+        let hide = (waiting && self.composer.is_some()
+            || self.pictures.is_open()
+            || self.deck.is_open()
+            || self.player.is_open()
+            || self.map.is_open()
+            || self.notes.is_open()
+            || self.chats.is_focused)
+            && self.screen.cursor_visible;
         if hide != self.cursor_hidden {
             self.cursor_hidden = hide;
             if hide {
@@ -865,6 +1046,18 @@ impl Skin {
         let Some(start) = start.filter(|&y| !self.screen.grid.row(y)[left + INPUT_COLUMN].has(BOLD | DIM)) else { return String::new() };
         let rows = (start..composer.start).take_while(|&y| y == start || (row(y).starts("  ") && !row(y).is_blank()));
         rows.map(|y| self.screen.text(&self.screen.grid.row(y)[left + INPUT_COLUMN..right])).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The answer to your last message as it stands on the screen, line by line.
+    pub fn answer_you_see(&self) -> String {
+        let Some(composer) = self.composer else { return String::new() };
+        let (left, right) = (composer.left, composer.left + composer.width);
+        let row = |y: usize| Line(&self.text[y][left..right]);
+        let sent = self.painter.messages.iter().filter(|message| message.0 == left).map(|message| message.3 + 1).max().unwrap_or(0);
+        let first = self.painter.answer.filter(|&y| y >= sent).unwrap_or(sent);
+        let lines = (first..composer.start).take_while(|&y| !row(y).has("Worked for "));
+        let text = |y: usize| self.screen.text(&self.screen.grid.row(y)[left + INPUT_COLUMN..right]).trim_end().to_string();
+        lines.map(text).collect::<Vec<_>>().join("\n")
     }
 
     /// The answer to your last message as words to listen to, without code and tables. Of one that is longer than the screen it is the
@@ -1048,6 +1241,7 @@ impl Skin {
         let mut left: Vec<Placed> = std::mem::take(&mut self.pictures.left);
         left.append(&mut self.screen.vanished);
         let mut wanted = vec![false; cols];
+        self.wiped.clear();
         for y in 0..rows {
             let row = y * cols;
             let mut inside = 0;
@@ -1069,6 +1263,7 @@ impl Skin {
                 }
                 *wanted = self.differs(row + x, x, cols, &mut inside) || ((stale || is_moved || left.iter().any(|placed| placed.covers(x, y))) && !source.has(LOCKED));
             }
+            self.wiped.extend(wanted.iter().zip(&self.screen.written[row..row + cols]).map(|(wanted, written)| *wanted || *written));
             for (touched, &(left, _, width, _)) in touched.iter_mut().zip(areas).filter(|(_, area)| (area.1..area.1 + area.3).contains(&y)) {
                 let (left, right) = (left.min(cols), cols.min(left + width));
                 *touched |= wanted[left..right].contains(&true) || self.screen.written[row + left..row + right].contains(&true);
@@ -1292,16 +1487,23 @@ mod tests {
     /// Whatever arrives, in any window: nothing breaks, Codex's bytes pass and nothing of ours stays behind.
     #[test]
     fn survives_anything() {
-        random_sessions("0..1500", false);
+        random_sessions("0..1500", false, false);
+    }
+
+    /// The same in the suit, with the map and the notes opened and closed on the way.
+    #[test]
+    fn survives_anything_in_the_suit() {
+        random_sessions("0..120", false, true);
+        random_sessions("0..40", true, true);
     }
 
     #[test]
-    fn survives_anything_next_to_the_cockpit() {
-        random_sessions("0..300", true);
+    fn survives_anything_next_to_the_sidebar() {
+        random_sessions("0..300", true, false);
     }
 
     /// More with SEEDS=1500..50000
-    fn random_sessions(seeds: &str, is_wide: bool) {
+    fn random_sessions(seeds: &str, is_wide: bool, in_suit: bool) {
         let seeds = std::env::var("SEEDS").unwrap_or(seeds.into());
         let (from, to) = seeds.split_once("..").unwrap();
         let mut drawn = 0;
@@ -1310,7 +1512,7 @@ mod tests {
             let (cols, rows) = if seed % 3 == 0 { (1 + dice.roll(30), 1 + dice.roll(8)) } else { (20 + dice.roll(120), 4 + dice.roll(50)) };
             let (cols, rows) = if is_wide { (130 + cols % 90, 24 + rows) } else { (cols, rows) };
             let mut skin = Skin::new(cols, rows, "");
-            let panel = |cols, rows| if is_wide { cockpit::width(cols, rows) } else { 0 };
+            let panel = |cols, rows| if is_wide { sidebar::width(cols, rows) } else { 0 };
             let left = |cols, rows| if is_wide && seed % 2 == 1 { chats::width(cols, rows, panel(cols, rows)) } else { 0 };
             (skin.left, skin.panel) = (left(cols, rows), panel(cols, rows));
             if seed % 4 > 0 {
@@ -1319,6 +1521,7 @@ mod tests {
             skin.painter.pictures = seed % 2 == 0;
             skin.painter.hud = seed % 4 == 0;
             skin.pictures.cell = (2.0, 4.0);
+            (skin.suit.is_on, skin.suit.place) = (in_suit, seed as usize / 4 % 4);
             let mut codex = b"\x1b[?1049h".to_vec();
             let mut out = Vec::new();
             let mut now = 1_000_000;
@@ -1370,6 +1573,12 @@ mod tests {
                     2 => skin.speech = Some(Speech { text: "words".into(), lit: 0.5, sent: Some((1, 1, None)), ..Speech::default() }),
                     3 => skin.speech = None,
                     5 => skin.notice(b"x", now),
+                    6 if in_suit => skin.notice(format!("\x1b[<{};{};{}M", [0, 35][dice.roll(2)], 1 + dice.roll(99), 1 + dice.roll(40)).as_bytes(), now),
+                    7 if in_suit => skin.suit.is_on = !skin.suit.is_on,
+                    8 if in_suit => skin.map.show("/".into(), now),
+                    9 if in_suit => skin.notes.show_blank(),
+                    10 if in_suit => drop((skin.map.handle(b"\x1b", now), skin.notes.handle(b"\x1b", now))),
+                    11 if in_suit => skin.come_back(),
                     4 => skin.note = Some("listening".into()),
                     _ => {}
                 }
@@ -1390,7 +1599,7 @@ mod tests {
                 seen = out.len();
                 // A terminal forgets the pictures of a screen that it leaves.
                 if !mirror.alternate {
-                    mirror.placed.retain(|id, _| !crate::stage::IDS.contains(id));
+                    mirror.placed.retain(|id, _| !crate::stage::IDS.contains(id) && !suit::IDS.contains(id));
                 }
                 let settled = skin.screen.alternate && !skin.screen.in_frame && !skin.screen.cursor_saved && skin.screen.at_rest() && !skin.is_holding();
                 if settled && let Some(i) = first_difference(&skin, &mirror) {
@@ -1406,6 +1615,10 @@ mod tests {
                     let ours = |id: &u32| mirror.placed.get(id).map(|placed| (placed.x, placed.y, placed.cols, placed.rows));
                     assert_eq!(crate::stage::IDS.each_ref().map(ours), skin.stage.areas(), "seed {seed}: pictures at {wide}x{tall} after {piece:?}");
                     drawn += skin.stage.areas().iter().flatten().count();
+                    let mut room: Vec<_> =
+                        mirror.placed.iter().filter(|(id, _)| suit::IDS.contains(id)).map(|(id, placed)| (*id, (placed.x, placed.y, placed.cols, placed.rows))).collect();
+                    room.sort_unstable();
+                    assert_eq!(room, skin.layer.areas(), "seed {seed}: the room at {wide}x{tall} after {piece:?}");
                 }
             }
             skin.flush(now, &mut out);
@@ -1697,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_never_wipes_the_cockpit() {
+    fn codex_never_wipes_the_sidebar() {
         let mut skin = Skin::new(200, 40, "auto");
         skin.panel = 50;
         let mut out = Vec::new();
@@ -1710,7 +1923,7 @@ mod tests {
         let mut out = Vec::new();
         skin.feed(b"\x1b[?1049l\x1b[3;170H\x1b[K", 4, &mut out);
         assert_eq!(out, b"\x1b[?1049l\x1b[3;170H\x1b[K");
-        // Without a cockpit nothing changes.
+        // Without a right side nothing changes.
         skin.panel = 0;
         let mut out = Vec::new();
         skin.feed(b"abc\x1b[K", 4, &mut out);
@@ -1893,6 +2106,25 @@ mod tests {
         // Without that signal they come after your next letters, never before them.
         skin.notice(b"a", 1_310_000);
         assert_eq!((sent(&mut skin, 1_310_010), sent(&mut skin, 1_310_500)), ([0, 0], [1, 1]));
+    }
+
+    #[test]
+    fn pictures_of_codex_come_back_too() {
+        let mut skin = new_chat(160, 50, |_| {});
+        let mut out = Vec::new();
+        skin.feed(b"\x1b[?2026h\x1b[40;5H\x1b_Ga=T,f=100,i=77,c=6,r=3,C=1,q=2;aGk=\x1b\\\x1b[?2026l", 1_300_000, &mut out);
+        out.clear();
+        skin.repaint(1_300_100, &mut out);
+        assert_eq!(count(&out, "i=77"), 0);
+        skin.come_back();
+        skin.repaint(1_300_200, &mut out);
+        assert_eq!((count(&out, "\x1b[40;5H\x1b_Ga=T,f=100,i=77,"), count(&out, "aGk=")), (1, 1));
+        // One that Codex has taken away stays away.
+        skin.feed(b"\x1b_Ga=d,d=I,i=77,q=2;\x1b\\", 1_300_300, &mut out);
+        out.clear();
+        skin.come_back();
+        skin.repaint(1_300_400, &mut out);
+        assert_eq!(count(&out, "i=77"), 0);
     }
 
     #[test]

@@ -6,11 +6,11 @@
 use unicode_width::UnicodeWidthChar;
 
 use crate::avatar::{self, Avatar};
-use crate::cockpit::{How, Step};
 use crate::color::{Color, Theme};
 use crate::grid::*;
 use crate::line::{Line, duration};
 use crate::motion::Motion;
+use crate::sidebar::{How, Step};
 use crate::sprite::Pose;
 use crate::stage::{Look, Wish};
 
@@ -134,8 +134,8 @@ pub struct Painter {
     pub is_split: bool,
     /// The tools of the newest turn that are on the screen.
     pub steps: Vec<Step>,
-    /// The reactor has a place in the cockpit.
-    pub has_cockpit: bool,
+    /// The reactor has a place on the right side.
+    pub has_sidebar: bool,
     /// Where the chats start that work, or worked last.
     works: Vec<usize>,
     /// The header of Codex is on the screen, so nothing has scrolled away yet.
@@ -426,7 +426,7 @@ impl Painter {
         let core = composer.filter(|_| self.messages.is_empty() && self.core_size.is_none()).and_then(|_| self.core_place(frame, pane, end));
         self.core_size = self.core_size.or(core.map(|(_, _, cols, rows)| (cols, rows)));
         self.large_core = self.core_size.or(self.large_core);
-        self.in_core |= (self.has_cockpit && !self.messages.is_empty()) || core.is_some() || (menu.is_some() && self.motion.is_in_core());
+        self.in_core |= (self.has_sidebar && !self.messages.is_empty()) || core.is_some() || (menu.is_some() && self.motion.is_in_core());
         let working = self.chat(frame, out, pane, end, composer.is_some());
         if let Some(place) = core {
             self.core(frame, out, pane, place, end);

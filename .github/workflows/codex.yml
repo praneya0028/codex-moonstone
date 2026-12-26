@@ -11,7 +11,7 @@ jobs:
     # Every day once the project is public. Before that only by hand.
     if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -23,4 +23,5 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && cargo build --release --locked
       - run: MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
       - run: PICTURES=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
-      - run: PICTURES=1 COCKPIT=1 CHATS=1 MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
+      - run: PICTURES=1 PANEL=1 CHATS=1 SUIT=workshop MOONSTONE="$PWD/target/release/moonstone" tests/check.sh
+      - run: SUIT=castle MOONSTONE="$PWD/target/release/moonstone" tests/check.sh

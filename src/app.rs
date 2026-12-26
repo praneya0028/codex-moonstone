@@ -5,23 +5,25 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::answers::Answers;
+use crate::answers::{Answers, SIGHT};
 use crate::avatar::Avatar;
 use crate::chats::{self, Go};
-use crate::cockpit;
 use crate::config::{self, Config};
-use crate::deck::{Act, Page};
+use crate::deck::{Act, NO_WORLD, Page};
 use crate::persona::{self, Speaker};
 use crate::pty::{self, Child, Raw};
 use crate::recall::Recall;
-use crate::skin::{CHATS, Door, ELSEWHERE, PANEL, PLAY, Skin, TALK};
+use crate::sidebar;
+use crate::skin::{CHATS, Door, ELSEWHERE, MAP, NOTES, PANEL, PLAY, SUIT, Skin, TALK};
 use crate::sound::{News, Sound};
 use crate::stage;
 use crate::voice::{Room, Voice};
-use crate::{keys, launch, paste, player};
+use crate::world::Kind;
+use crate::{keys, launch, map, notes, paste, player};
 
 /// The terminal answers at once, or not at all.
 const ANSWER_MS: i64 = 900;
+const MOST_ASKED: u32 = 20;
 const SETTLE_MS: i64 = 60;
 const IDLE_MS: i64 = 60_000;
 const FRAME_MS: i64 = 33;
@@ -105,6 +107,10 @@ struct App {
     /// The videos you saw last.
     seen: Vec<PathBuf>,
     probe: Probe,
+    /// Text that is being pasted into the notes.
+    noted: paste::Reader,
+    /// You were writing when a question came, so keys are held back until you pause.
+    was_writing: bool,
 }
 
 /// Runs Codex under the look and returns its exit code.
@@ -122,6 +128,8 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.pictures.cell = cell_size(size);
     skin.painter.motion.still = !config.is_on("motion");
     skin.painter.zen = config.is_on("zen");
+    (skin.suit.is_on, skin.suit.still, skin.map.still) = (config.is_on("suit"), !config.is_on("motion"), !config.is_on("motion"));
+    skin.suit.wear(&config.world);
     skin.painter.avatar = Some(Avatar::named(&config.avatar));
     skin.stage.name = Avatar::named(&config.avatar).name;
     skin.painter.pictures = look && stage::is_supported();
@@ -131,6 +139,7 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
     skin.has_voice = config.is_on("voice") && helper.is_some();
     (skin.name, skin.you) = (config.name.clone(), config.you.clone());
     (skin.deck.theme, skin.deck.avatar, skin.deck.on) = (config.theme.clone(), config.avatar.clone(), config.switches());
+    skin.deck.world = if skin.suit.is_on { config.world.clone() } else { String::new() };
     let mut app = App {
         child,
         raw,
@@ -167,6 +176,8 @@ pub fn run(program: &str, args: &[OsString], look: bool, config: &Config, helper
         rests_until: 0,
         seen: Vec::new(),
         probe: Probe::default(),
+        noted: paste::Reader::default(),
+        was_writing: false,
     };
     // Whatever fails in our own code, the session goes on. From then on it is Codex and nothing else.
     let code = loop {
@@ -195,11 +206,23 @@ struct Probe {
     is_idle: bool,
     /// A terminal that never answers is not asked any more.
     silent: usize,
+    /// The numbers of our last question about pictures and of the last one that was answered.
+    asked: u32,
+    seen: u32,
+    /// The window may still be putting itself together, so the pictures are drawn a second time.
+    again: bool,
 }
 
 impl Probe {
-    fn due(&self) -> Option<i64> {
-        (self.silent < 3).then_some(self.asked_at + if self.is_idle { 1000 } else { 250 })
+    fn due(&self) -> i64 {
+        self.asked_at + if self.is_idle { 500 } else { 250 }
+    }
+
+    /// Returns whether a question in between was lost. A hidden window hears nothing and later comes back without its pictures.
+    fn saw(&mut self, number: u32) -> bool {
+        let is_lost = number > self.seen + 1;
+        self.seen = number;
+        std::mem::replace(&mut self.again, is_lost) || is_lost
     }
 }
 
@@ -208,11 +231,21 @@ impl App {
         let mut buffer = vec![0; 1 << 16];
         loop {
             let time = now();
-            let due =
-                [self.hold_until, self.frame_at, self.suspend_at, self.recall.due, self.esc_until, self.answers.due, self.voice.due(time), self.probe_due(), self.chats_due()]
-                    .into_iter()
-                    .flatten()
-                    .min();
+            let due = [
+                self.hold_until,
+                self.frame_at,
+                self.suspend_at,
+                self.recall.due,
+                self.esc_until,
+                self.answers.due,
+                self.voice.due(time),
+                self.probe_due(),
+                self.chats_due(),
+                self.skin.notes.due(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let voice = self.voice.output();
             let mut fds = vec![(0, false), (self.child.master, !self.input.is_empty()), (signals, false)];
             fds.extend(voice.map(|fd| (fd, false)));
@@ -279,6 +312,7 @@ impl App {
     fn hang_up(&mut self) -> i32 {
         self.voice.close();
         self.skin.player.shut();
+        self.skin.notes.shut();
         std::process::exit(129)
     }
 
@@ -299,6 +333,13 @@ impl App {
         for answer in answers {
             if let Some(place) = answer.strip_prefix(b"\x1b[?") {
                 self.probed(place, time);
+            } else if let Some(number) = answer.strip_prefix(SIGHT.as_bytes()) {
+                let number = String::from_utf8_lossy(&number[..number.len().min(6)]).parse().unwrap_or(0);
+                self.answers.sight = number < self.probe.asked;
+                if self.probe.saw(number) {
+                    self.skin.come_back();
+                    self.repaint(time);
+                }
             } else if self.skin.color(&answer) {
                 self.input.extend_from_slice(&answer);
             } else {
@@ -313,6 +354,14 @@ impl App {
     }
 
     fn typed(&mut self, key: &[u8], time: i64) {
+        if self.noted.is_inside {
+            if self.skin.notes.is_open() {
+                self.for_notes(key, time);
+                return self.repaint(time);
+            }
+            // The sheet has closed in the middle of it. The rest belongs to nobody.
+            (self.noted, self.swallows) = (paste::Reader::default(), true);
+        }
         if self.swallows {
             self.swallow_paste(key);
             return;
@@ -336,12 +385,16 @@ impl App {
             for part in keys::parts(key) {
                 match part {
                     b"\x1b[I" => {
-                        self.here = Some(true);
+                        (self.here, self.skin.is_alone) = (Some(true), false);
+                        if self.probe.seen == 0 {
+                            // Maybe it was hidden from the start.
+                            self.probe.asked = 0;
+                        }
                         self.ask_colors(time);
                         self.skin.come_back();
                         self.repaint(time);
                     }
-                    b"\x1b[O" => self.here = Some(false),
+                    b"\x1b[O" => (self.here, self.skin.is_alone) = (Some(false), true),
                     b"\r" => self.skin.pictures.send(&self.skin.screen, self.skin.composer),
                     _ => {}
                 }
@@ -357,7 +410,7 @@ impl App {
                 own = left;
                 key = &own;
             }
-            // What happens in the cockpit is not for Codex.
+            // What happens on the right side is not for Codex.
             let cols = self.skin.screen.grid.cols - self.skin.panel;
             let all = [&self.tail[..], key].concat();
             let has = |what: &[u8]| find(&all, what).is_some();
@@ -407,8 +460,20 @@ impl App {
             if command == TALK {
                 return self.talk(time);
             }
+            if command == NOTES {
+                self.open_notes(time);
+                return self.repaint(time);
+            }
+            if command == MAP {
+                self.open_map(time);
+                return self.repaint(time);
+            }
+            if command == SUIT {
+                self.flip("suit", time);
+                return self.repaint(time);
+            }
             if command == PANEL || command == CHATS {
-                return self.turn(if command == PANEL { Door::Cockpit } else { Door::Chats }, time);
+                return self.turn(if command == PANEL { Door::Panel } else { Door::Chats }, time);
             }
             self.open_deck(if command == PLAY { Page::Videos } else { Page::Main }, time);
             return self.repaint(time);
@@ -444,6 +509,9 @@ impl App {
     fn is_for_deck(&mut self, key: &[u8], time: i64) -> bool {
         // The key was meant for our panel. It must not answer the question that has just taken its place.
         if time < self.rests_until && !keys::is_passive(key) {
+            if self.was_writing {
+                self.rests_until = time + REST_MS;
+            }
             self.swallow_paste(key);
             return true;
         }
@@ -457,12 +525,25 @@ impl App {
             }
             return true;
         }
+        if self.skin.notes.is_open() {
+            self.for_notes(key, time);
+            return true;
+        }
+        if self.skin.map.is_open() {
+            if !self.swallow_paste(key) {
+                if let Some(map::Wish::Ask(question)) = self.skin.map.handle(key, time) {
+                    keys::paste(&question, &mut self.input);
+                }
+                self.pass_reports(key);
+            }
+            return true;
+        }
         if !self.skin.deck.is_open() {
             let parts = keys::parts(key);
             let mut clicks = parts.iter().filter_map(|part| keys::mouse(part)).filter(|mouse| mouse.is_left_down()).map(|mouse| (mouse.x, mouse.y));
             let click = clicks.next().filter(|_| !self.skin.pictures.is_open());
             let is_there = self.skin.screen.alternate && !self.skin.screen.away;
-            let door = click.and_then(|(x, y)| self.skin.door(x, y)).or(keys::is_cockpit(key).then_some(Door::Cockpit));
+            let door = click.and_then(|(x, y)| self.skin.door(x, y)).or(keys::is_panel(key).then_some(Door::Panel));
             if let Some(door) = door.filter(|door| is_there && *door != Door::Deck) {
                 self.turn(door, time);
                 return true;
@@ -503,6 +584,49 @@ impl App {
         self.skin.deck.show(page, time);
     }
 
+    fn open_notes(&mut self, time: i64) {
+        let size = pty::size();
+        if (size.ws_col as usize) < notes::LEAST.0 || (size.ws_row as usize) < notes::LEAST.1 {
+            return self.voice.note(&format!("notes need a window of {} columns and {} rows", notes::LEAST.0, notes::LEAST.1), time);
+        }
+        self.skin.deck.shut();
+        self.skin.notes.show(&self.skin.folder);
+    }
+
+    /// What you do on the sheet for notes.
+    fn for_notes(&mut self, input: &[u8], time: i64) {
+        for piece in self.noted.read(input) {
+            let key = match piece {
+                paste::Piece::Text(text) => {
+                    self.skin.notes.add(&text, time);
+                    continue;
+                }
+                paste::Piece::Keys(key) => key,
+            };
+            for wish in self.skin.notes.handle(&key, time) {
+                match wish {
+                    notes::Wish::Hand(text) => keys::paste(&text, &mut self.input),
+                    notes::Wish::Answer => {
+                        let answer = self.skin.answer_you_see();
+                        self.skin.notes.add_answer(&answer, time);
+                    }
+                    notes::Wish::Copy(bytes) => self.print(&bytes),
+                }
+            }
+            self.pass_reports(&key);
+        }
+        self.pasting = self.noted.is_inside;
+    }
+
+    fn open_map(&mut self, time: i64) {
+        let size = pty::size();
+        if (size.ws_col as usize) < map::LEAST.0 || (size.ws_row as usize) < map::LEAST.1 {
+            return self.voice.note(&format!("the map needs a window of {} columns and {} rows", map::LEAST.0, map::LEAST.1), time);
+        }
+        self.skin.deck.shut();
+        self.skin.map.show(self.skin.folder.clone(), time);
+    }
+
     fn play(&mut self, files: Vec<PathBuf>, time: i64) {
         self.skin.deck.shut();
         let Some(file) = files.into_iter().next() else { return };
@@ -523,7 +647,7 @@ impl App {
             // While Codex works, Esc would stop it.
             Act::Rewind if self.at_work => self.voice.note("you can go back when Codex is done", time),
             Act::Rewind => {
-                self.skin.cockpit.forget();
+                self.skin.sidebar.forget();
                 self.input.extend_from_slice(GO_BACK);
             }
             Act::Command(command) => self.order(command.into(), time),
@@ -536,15 +660,31 @@ impl App {
             Act::Try(name, value) => self.wear(name, value),
             Act::Keep(name, value) => {
                 self.wear(name, value);
-                let kept = if name == "theme" { &mut self.skin.deck.theme } else { &mut self.skin.deck.avatar };
-                *kept = value.into();
+                if name == "world" {
+                    if value != NO_WORLD {
+                        self.config.world = value.into();
+                    }
+                    if self.config.is_on("suit") == (value == NO_WORLD) {
+                        self.flip("suit", time);
+                    }
+                    if value == NO_WORLD {
+                        return;
+                    }
+                }
+                match name {
+                    "theme" => self.skin.deck.theme = value.into(),
+                    "world" => self.skin.deck.world = value.into(),
+                    _ => self.skin.deck.avatar = value.into(),
+                }
                 let _ = config::set(name, &format!("\"{value}\""));
             }
             Act::Flip(name) => self.flip(name, time),
             Act::Play(file) => self.play(vec![file], time),
-            Act::Panel => self.turn(Door::Cockpit, time),
+            Act::Panel => self.turn(Door::Panel, time),
             Act::Chats if self.skin.left > 0 => self.skin.chats.focus(),
             Act::Chats => self.turn(Door::Chats, time),
+            Act::Map => self.open_map(time),
+            Act::Notes => self.open_notes(time),
             Act::Page(_) => {}
         }
     }
@@ -552,15 +692,23 @@ impl App {
     /// Types a command. Its Enter follows when Codex has it in the box.
     fn order(&mut self, command: String, time: i64) {
         if ELSEWHERE.iter().any(|name| command.starts_with(name)) {
-            self.skin.cockpit.forget();
+            self.skin.sidebar.forget();
         }
         keys::paste(&command, &mut self.input);
         self.command = Some((command, time + COMMAND_MS));
     }
 
     fn wear(&mut self, name: &str, value: &str) {
-        if name == "theme" {
-            return self.skin.theme.restyle(value);
+        match name {
+            "theme" => return self.skin.theme.restyle(value),
+            "world" => {
+                self.skin.suit.is_on = value != NO_WORLD;
+                if self.skin.suit.is_on {
+                    self.skin.suit.wear(value);
+                }
+                return;
+            }
+            _ => {}
         }
         let avatar = Avatar::named(value);
         self.skin.painter.avatar = Some(avatar);
@@ -572,8 +720,8 @@ impl App {
         let size = pty::size();
         let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
         let (name, other, is_shown, room) = match door {
-            Door::Chats => ("chats", "cockpit", self.skin.left > 0, chats::width(cols, rows, 0)),
-            _ => ("cockpit", "chats", self.skin.panel > 0, cockpit::width(cols, rows)),
+            Door::Chats => ("chats", "panel", self.skin.left > 0, chats::width(cols, rows, 0)),
+            _ => ("panel", "chats", self.skin.panel > 0, sidebar::width(cols, rows)),
         };
         if !is_shown && (room == 0 || self.config.is_on("zen") || self.skin.is_strange && door == Door::Chats) {
             return self.voice.note(
@@ -586,7 +734,7 @@ impl App {
             );
         }
         // Where both do not fit, the one you ask for wins.
-        if !is_shown && self.config.is_on(other) && chats::width(cols, rows, cockpit::width(cols, rows)) == 0 {
+        if !is_shown && self.config.is_on(other) && chats::width(cols, rows, sidebar::width(cols, rows)) == 0 {
             self.flip(other, time);
         }
         if self.config.is_on(name) == is_shown {
@@ -626,11 +774,21 @@ impl App {
     }
 
     fn probe_due(&self) -> Option<i64> {
-        self.probe.due().filter(|_| self.skin.enabled && self.skin.screen.alternate && self.here != Some(false))
+        (self.skin.enabled && self.skin.screen.alternate && (self.asks_for_place() || self.asks_for_pictures())).then(|| self.probe.due())
+    }
+
+    /// A terminal that has never answered does not know the question.
+    fn asks_for_pictures(&self) -> bool {
+        self.skin.painter.pictures && (self.probe.seen > 0 || self.probe.asked < MOST_ASKED)
+    }
+
+    /// Nobody can wipe the window with a key while you are somewhere else.
+    fn asks_for_place(&self) -> bool {
+        self.probe.silent < 3 && self.here != Some(false)
     }
 
     fn chats_due(&self) -> Option<i64> {
-        (self.skin.left > 0 && self.here != Some(false)).then(|| self.skin.chats.due())
+        (self.skin.left > 0 && (self.here != Some(false) || !self.skin.chats.is_read)).then(|| self.skin.chats.due())
     }
 
     /// Codex waits for the place of its cursor, whatever else the keys do right now.
@@ -657,18 +815,23 @@ impl App {
         let on = self.config.flip(name);
         let painter = &mut self.skin.painter;
         match name {
-            "motion" => painter.motion.still = !on,
+            "motion" => (painter.motion.still, self.skin.suit.still, self.skin.map.still) = (!on, !on, !on),
             "hud" => painter.hud = on,
             "zen" => {
                 painter.zen = on;
                 self.fit();
             }
-            "cockpit" | "chats" => self.fit(),
+            "panel" | "chats" => self.fit(),
             "sound" => self.sound.turn(on),
             "speak" => {
                 self.speaker.on = on;
                 self.greeted = true;
                 self.speaker.say(&persona::ready(&self.skin.you, time));
+            }
+            "suit" => {
+                self.skin.suit.is_on = on;
+                self.skin.suit.wear(&self.config.world);
+                self.skin.deck.world = if on { self.config.world.clone() } else { String::new() };
             }
             "wait_for_me" => self.wait_for_me = on,
             "ask_twice" => self.ask_twice = on,
@@ -717,7 +880,7 @@ impl App {
     /// What follows from the screen Codex shows now.
     fn look(&mut self, time: i64) {
         if std::mem::take(&mut self.skin.interrupted) {
-            self.rests_until = time + REST_MS;
+            (self.rests_until, self.was_writing) = (time + REST_MS, std::mem::take(&mut self.skin.was_writing));
         }
         let painter = &self.skin.painter;
         let news = self.sound.watch(painter.motion.is_busy(), painter.needs_you, self.here.map(|here| !here), time);
@@ -725,6 +888,7 @@ impl App {
         let has_ended = std::mem::replace(&mut self.at_work, at_work) && !at_work;
         if has_ended {
             self.voice.answered();
+            self.skin.suit.wave(Kind::Done, (0.5, 0.5), time);
             // Without the activity in the title nobody knows whether this was the end or only the start of the answer.
             if self.voice.is_live() && !self.skin.screen.tells_running {
                 self.voice.leave(&mut self.skin);
@@ -895,6 +1059,12 @@ impl App {
             self.repaint(time);
         }
         self.look_after_screen(time);
+        if self.skin.notes.tick(time) {
+            self.repaint(time);
+        }
+        if self.skin.notes.has_trouble() {
+            self.voice.note("your notes cannot be saved right now. They are still there in /notes", time);
+        }
         if is_due(self.recall.due) {
             self.recall.restore(&self.skin, &mut self.input);
         }
@@ -934,8 +1104,14 @@ impl App {
         self.probe.asked_at = time;
         self.probe.is_idle = time - self.skin.painter.motion.key_at > IDLE_MS;
         let is_free = self.skin.enabled && screen.alternate && !screen.away && !screen.in_frame && screen.at_rest() && !self.skin.is_holding();
-        if is_free && !self.answers.place {
-            self.probe.place = screen.cursor();
+        self.answers.sight &= self.asks_for_pictures();
+        if is_free && self.asks_for_pictures() {
+            self.probe.asked = (self.probe.asked + 1) % 1_000_000;
+            self.answers.sight = true;
+            self.print(format!("{SIGHT}{:06},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", self.probe.asked).as_bytes());
+        }
+        if is_free && self.asks_for_place() && !self.answers.place {
+            self.probe.place = self.skin.screen.cursor();
             self.answers.place = true;
             self.probe.sent_at = time;
             self.print(b"\x1b[?6n");
@@ -1036,7 +1212,7 @@ impl App {
         self.share(size);
     }
 
-    /// Gives Codex the columns that the cockpit leaves.
+    /// Gives Codex the columns that the right side leaves.
     fn share(&mut self, size: libc::winsize) {
         (self.skin.left, self.skin.panel) = self.sides(size);
         self.child.resize(narrow(size, self.skin.left + self.skin.panel));
@@ -1072,29 +1248,37 @@ impl App {
         self.skin.flush(now(), &mut out);
         self.print(&out);
         self.settle();
+        self.skin.notes.shut();
+        // What could not be saved is at least on the screen of your shell.
+        for text in self.skin.notes.unsaved() {
+            self.print(format!("Moonstone could not save this note:\r\n{}\r\n", text.replace('\n', "\r\n")).as_bytes());
+        }
         code
     }
 
-    /// The answer to our last question must not end up in your shell.
+    /// The answers to our last questions must not end up in your shell.
     fn settle(&mut self) {
         let mut buffer = [0; 256];
-        if self.answers.place
+        let mut open = usize::from(self.answers.place) + usize::from(self.answers.sight);
+        while open > 0
             && pty::wait(&[(0, false)], Some(SETTLE_MS))[0]
             && let Ok(Some(size)) = pty::read(0, &mut buffer)
         {
-            self.input.extend(self.answers.split(&buffer[..size], false, now()).0);
+            let (rest, found) = self.answers.split(&buffer[..size], false, now());
+            self.input.extend(rest);
+            open = open.saturating_sub(found.len());
         }
-        self.answers.place = false;
+        (self.answers.place, self.answers.sight) = (false, false);
     }
 }
 
-/// Columns of the chats on the left and of the cockpit on the right.
+/// Columns of the chats on the left and of the right side on the right.
 fn sides(config: &Config, size: libc::winsize) -> (usize, usize) {
     let (cols, rows) = (size.ws_col as usize, size.ws_row as usize);
     if config.is_on("zen") {
         return (0, 0);
     }
-    let panel = if config.is_on("cockpit") { cockpit::width(cols, rows) } else { 0 };
+    let panel = if config.is_on("panel") { sidebar::width(cols, rows) } else { 0 };
     (if config.is_on("chats") { chats::width(cols, rows, panel) } else { 0 }, panel)
 }
 
@@ -1111,4 +1295,21 @@ fn cell_size(size: libc::winsize) -> (f64, f64) {
 
 fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
     bytes.windows(what.len()).position(|part| part == what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Probe;
+
+    #[test]
+    fn notices_that_the_window_was_hidden() {
+        let mut probe = Probe::default();
+        let mut saw = |numbers: &[u32]| numbers.iter().map(|number| probe.saw(*number)).collect::<Vec<_>>();
+        // Slow answers are answers too. Only a lost one counts, and then twice.
+        assert_eq!(saw(&[1, 2, 3, 4]), [false; 4]);
+        assert_eq!(saw(&[9, 10, 11, 12]), [true, true, false, false]);
+        assert_eq!(saw(&[14, 17, 18, 19]), [true, true, true, false]);
+        // The numbers start again one day.
+        assert_eq!(saw(&[999_999, 0, 1, 2]), [true, true, false, false]);
+    }
 }

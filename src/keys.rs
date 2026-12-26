@@ -63,6 +63,15 @@ impl Mouse {
         self.button == 0 && self.down
     }
 
+    pub fn is_right_down(&self) -> bool {
+        self.button == 2 && self.down
+    }
+
+    /// Any button was let go.
+    pub fn is_up(&self) -> bool {
+        !self.down
+    }
+
     pub fn is_left_up(&self) -> bool {
         self.button == 0 && !self.down
     }
@@ -186,9 +195,14 @@ pub fn is_deck(input: &[u8]) -> bool {
     is_press(input, b"\x0b", "107", "5")
 }
 
-/// Ctrl+\, which closes and opens the cockpit.
-pub fn is_cockpit(input: &[u8]) -> bool {
+/// Ctrl+\, which closes and opens the right side.
+pub fn is_panel(input: &[u8]) -> bool {
     is_press(input, b"\x1c", "92", "5")
+}
+
+/// Ctrl and a letter on its own.
+pub fn is_ctrl(input: &[u8], letter: u8) -> bool {
+    is_press(input, &[letter & 0x1f], &letter.to_string(), "5")
 }
 
 /// Ctrl+C on its own.

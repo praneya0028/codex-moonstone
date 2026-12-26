@@ -29,9 +29,9 @@ const QUERIES: [&str; 2] = [
     "select id, title as words, cwd, coalesce(git_origin_url,'') as origin, updated_at*1000 as at, 0 as pinned from threads where archived=0 and source not like '{%' order by at desc limit 400",
 ];
 
-/// Columns for the chats when Codex and the cockpit need theirs.
-pub fn width(cols: usize, rows: usize, cockpit: usize) -> usize {
-    if rows >= ROWS && cols >= WIDTH + LEAST + cockpit { WIDTH } else { 0 }
+/// Columns for the chats when Codex and the right side need theirs.
+pub fn width(cols: usize, rows: usize, sidebar: usize) -> usize {
+    if rows >= ROWS && cols >= WIDTH + LEAST + sidebar { WIDTH } else { 0 }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,7 +93,7 @@ pub struct Chats {
     stamp: Option<SystemTime>,
     failed: bool,
     /// The list was there at least once, maybe without a chat in it.
-    is_read: bool,
+    pub is_read: bool,
     /// The folder you are in.
     pub folder: String,
     /// The keyboard belongs to it.
@@ -367,7 +367,7 @@ impl Chats {
         }
         self.spots = spots;
         let since = *self.since.get_or_insert(motion.now);
-        crate::cockpit::build_up(canvas, theme, motion, since, 0..left);
+        crate::sidebar::build_up(canvas, theme, motion, since, 0..left);
     }
 }
 
@@ -444,6 +444,10 @@ fn project(folder: &str, origin: &str) -> String {
     let name = last(origin);
     if !name.is_empty() {
         return one_line(name.trim_end_matches(".git"));
+    }
+    // The app makes a folder for every chat without a project and names it after your first words.
+    if folder.contains("/Documents/Codex/") {
+        return "Codex app".into();
     }
     let main = folder.split("/.worktrees/").next().unwrap_or_default();
     if std::env::var("HOME").is_ok_and(|home| home == main) { "home".into() } else { one_line(&last(main)) }
@@ -551,6 +555,7 @@ mod tests {
     #[test]
     fn knows_projects_and_ages() {
         assert_eq!(project("/a/b/.worktrees/c", ""), "b");
+        assert_eq!(project("/Users/ada/Documents/Codex/2026-12-19/why-is-the-sky", ""), "Codex app");
         assert_eq!((project("/x", "git@github.com:me/shop.git"), project("/x", "https://github.com/me/site/")), ("shop".into(), "site".into()));
         assert_eq!([30_000, 300_000, 7_200_000, 180_000_000, 2_000_000_000].map(age), ["now", "5m", "2h", "2d", "3w"]);
         assert_eq!((width(135, 40, 0), width(136, 40, 0), width(170, 40, 40), width(176, 40, 40), width(200, 15, 0)), (0, 36, 0, 36, 0));

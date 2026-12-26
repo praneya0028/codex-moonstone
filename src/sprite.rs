@@ -283,7 +283,7 @@ fn crc(bytes: &[u8]) -> u32 {
 }
 
 /// A PNG file: its size, its kind of pixels, what else belongs to it and its rows, each with a zero in front.
-fn file(size: (usize, usize), kind: u8, more: &[(&[u8; 4], Vec<u8>)], rows: &[u8], effort: u8) -> Vec<u8> {
+pub fn file(size: (usize, usize), kind: u8, more: &[(&[u8; 4], Vec<u8>)], rows: &[u8], effort: u8) -> Vec<u8> {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut chunk = |name: &[u8; 4], data: &[u8]| {
         png.extend((data.len() as u32).to_be_bytes());

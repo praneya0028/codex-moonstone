@@ -1,6 +1,8 @@
 // The only words the look may change. Anything else is a failure.
 const P='Forged|Wove|Composed|Orbited|Tuned|Crafted|Mapped|Refined|Shaped|Charted|Distilled|Assembled|Polished|Sculpted|Synthesized|Navigated|Brewed|Engineered|Illuminated|Harmonized',A='Forging|Weaving|Composing|Orbiting|Tuning|Crafting|Mapping|Refining|Shaping|Charting|Distilling|Assembling|Polishing|Sculpting|Synthesizing|Navigating|Brewing|Engineering|Illuminating|Harmonizing'
 export const norm=l=>{l=l.replace(/\u200b/g,'')
+ // The room of the suit, where it is made of dots.
+ l=l.replace(/[\u2800-\u28ff]/g,' ')
  // The top row of the avatar.
  if(/^[\s▀▄]+$/.test(l))return ''
  // The greeting next to it.

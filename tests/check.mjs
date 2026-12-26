@@ -58,9 +58,9 @@ recap_2026_seen = true
   return { home, work: fs.realpathSync(work), log, port, group }
 }
 
-// With COCKPIT=1 and CHATS=1 our window is wider, so Codex gets the same columns next to our sides.
+// With SUIT=castle there is a room behind the words. With PANEL=1 and CHATS=1 our window is wider, so Codex gets the same columns next to our sides.
 const sides = (cols, rows) => {
-  const right = process.env.COCKPIT && cols >= 150 && rows >= 28 ? 40 : 0
+  const right = process.env.PANEL && cols >= 150 && rows >= 28 ? 40 : 0
   return [process.env.CHATS && rows >= 16 && cols >= 136 + right ? 36 : 0, right]
 }
 function around(cols, rows) {
@@ -74,7 +74,7 @@ async function drive({ home, work, port, log, group }, command, isOurs = false) 
   // Never the real microphone, editor or settings.
   Object.assign(env, { CODEX_HOME: home, XDG_CONFIG_HOME: home, MOCK_KEY: 'x', TERM: 'xterm-256color', COLORTERM: 'truecolor', MOONSTONE_AUDIO_FILE: '/dev/null', EDITOR: path.join(root, 'editor.sh'), VISUAL: path.join(root, 'editor.sh') })
   fs.mkdirSync(path.join(home, 'moonstone'), { recursive: true })
-  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `cockpit = ${Boolean(process.env.COCKPIT)}\nchats = ${Boolean(process.env.CHATS)}\n`)
+  fs.writeFileSync(path.join(home, 'moonstone', 'config.toml'), `panel = ${Boolean(process.env.PANEL)}\nchats = ${Boolean(process.env.CHATS)}\nsuit = ${Boolean(process.env.SUIT)}\nworld = "${process.env.SUIT ?? 'workshop'}"\n`)
   if (process.env.PICTURES) Object.assign(env, { TERM_PROGRAM: 'Orca', ORCA_IMAGE_PROTOCOL: 'kitty' })
   let [cols, rows] = [110, 44]
   const all = () => isOurs ? around(cols, rows) : cols
@@ -97,6 +97,7 @@ async function drive({ home, work, port, log, group }, command, isOurs = false) 
     term.write(letters.write(data))
     if (text.includes('\x1b]11;?')) child.write('\x1b]11;rgb:2424/2727/2e2e\x1b\\')
     if (text.includes('\x1b]10;?')) child.write('\x1b]10;rgb:ffff/ffff/ffff\x1b\\')
+    for (const [, id] of text.matchAll(/\x1b_G(i=1837\d+),[^\x1b]*a=q/g)) child.write(`\x1b_G${id};OK\x1b\\`)
   })
   term.onData(data => child.write(data))
   const screen = () => Array.from({ length: term.rows }, (_, y) => term.buffer.active.getLine(y).translateToString(true, left(), left() + cols).trimEnd())
